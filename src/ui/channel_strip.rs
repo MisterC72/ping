@@ -63,7 +63,7 @@ pub fn draw_channel_strip(ui: &mut egui::Ui, props: StripProps<'_>, edits: &mut 
                 // 2. Device row (fixed height taller than ComboBox so every column aligns to the pixel)
                 egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                     let row_h = 26.0;
-                    ui.set_width(width - 20.0);
+                    ui.set_width((width - 20.0).max(60.0));
                     ui.set_min_height(row_h);
                     ui.allocate_ui_with_layout(
                         Vec2::new(width - 20.0, row_h),
@@ -123,7 +123,7 @@ pub fn draw_channel_strip(ui: &mut egui::Ui, props: StripProps<'_>, edits: &mut 
 
                 // 4. Apps box (drop target)
                 egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
-                    ui.set_width(width - 20.0);
+                    ui.set_width((width - 20.0).max(60.0));
                     ui.label(
                         RichText::new(if is_master { "Apps to be routed" } else { "Apps" })
                             .size(11.0)

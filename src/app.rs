@@ -123,8 +123,10 @@ impl AudioRouterApp {
         let available_w = ui.available_width();
         let available_h = ui.available_height();
         let spacing = 2.0_f32;
+        let stroke_w = 2.0_f32; // 1px left + 1px right border on each strip frame
         let count = config.channels.len().max(1) as f32;
-        let strip_w = ((available_w - spacing * (count - 1.0)) / count).clamp(180.0, 260.0);
+        let safety = 4.0_f32;
+        let strip_w = ((available_w - safety - stroke_w * count - spacing * (count - 1.0)) / count).clamp(180.0, 260.0);
 
         // Allocate vertical space uniformly across every column; ChatMix sits
         // in its own bar below the mixer so all faders and boxes line up.
@@ -168,7 +170,7 @@ impl AudioRouterApp {
                 });
 
                 ui.add_space(chatmix_gap);
-                let total_w = (strip_w * count + spacing * (count - 1.0)).max(240.0);
+                let total_w = ((strip_w + stroke_w) * count + spacing * (count - 1.0) - stroke_w).max(240.0);
                 let mut chatmix = config.chatmix;
                 if draw_chatmix(ui, &mut chatmix, total_w) {
                     edits.push(Edit::ChatMix(chatmix));
