@@ -406,11 +406,14 @@ impl Engine {
         }
     }
 
-    /// Mic meters need an open capture stream; only keep it while the UI is visible
-    /// so the Windows "microphone in use" indicator isn't shown permanently.
+    /// Mic meters need an open capture stream; only keep it when the user opts in
+    /// and the UI is visible, so the Windows "microphone in use" indicator stays off.
     fn update_mic_monitor(&mut self, visible: bool) {
-        let mic_id = self.lock().config.mic().map(|c| c.id.clone());
-        let wanted = if visible {
+        let (mic_id, enabled) = {
+            let s = self.lock();
+            (s.config.mic().map(|c| c.id.clone()), s.config.settings.mic_monitor)
+        };
+        let wanted = if visible && enabled {
             mic_id.and_then(|id| self.effective.get(&id).cloned().flatten())
         } else {
             None

@@ -76,11 +76,12 @@ impl ChannelState {
 pub struct Settings {
     pub close_to_tray: bool,
     pub start_with_windows: bool,
+    pub mic_monitor: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { close_to_tray: true, start_with_windows: false }
+        Self { close_to_tray: true, start_with_windows: false, mic_monitor: false }
     }
 }
 
@@ -143,6 +144,7 @@ pub enum Edit {
     ToggleMasterMute,
     SetCloseToTray(bool),
     SetStartWithWindows(bool),
+    SetMicMonitor(bool),
 }
 
 impl MixerConfig {
@@ -382,6 +384,7 @@ impl MixerConfig {
             }
             Edit::SetCloseToTray(value) => self.settings.close_to_tray = *value,
             Edit::SetStartWithWindows(value) => self.settings.start_with_windows = *value,
+            Edit::SetMicMonitor(value) => self.settings.mic_monitor = *value,
         }
     }
 }

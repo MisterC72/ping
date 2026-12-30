@@ -245,6 +245,14 @@ impl AudioRouterApp {
                 if ui.checkbox(&mut autostart, "Start with Windows (minimized to tray)").changed() {
                     edits.push(Edit::SetStartWithWindows(autostart));
                 }
+                let mut mic_monitor = settings.mic_monitor;
+                if ui
+                    .checkbox(&mut mic_monitor, "Monitor microphone level meter")
+                    .on_hover_text("Keeps a silent capture stream open while the window is visible (triggers the Windows mic-in-use indicator).")
+                    .changed()
+                {
+                    edits.push(Edit::SetMicMonitor(mic_monitor));
+                }
                 ui.add_space(10.0);
                 ui.label(RichText::new("GLOBAL HOTKEYS").size(10.5).strong().color(theme::TEXT_MUTED));
                 egui::Grid::new("hotkey_grid").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
