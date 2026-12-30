@@ -291,11 +291,11 @@ pub fn h_divider(ui: &mut egui::Ui, width: f32) {
 
 /// Vertical fader with a live level meter beside the track. Double-click resets to 100%.
 pub fn vertical_fader(ui: &mut egui::Ui, value: &mut f32, meter: f32, accent: Color32, height: f32) -> bool {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(44.0, height), Sense::click_and_drag());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(76.0, height), Sense::click_and_drag());
     let mut changed = false;
 
-    let thumb_h = 22.0;
-    let thumb_w = 16.0;
+    let thumb_h = 26.0;
+    let thumb_w = 22.0;
     let track_top = rect.top() + thumb_h * 0.5;
     let track_bottom = rect.bottom() - thumb_h * 0.5;
     let track_span = (track_bottom - track_top).max(1.0);
@@ -316,30 +316,40 @@ pub fn vertical_fader(ui: &mut egui::Ui, value: &mut f32, meter: f32, accent: Co
     let response = response.on_hover_text(format!("{}%", (*value * 100.0).round() as i32));
 
     let painter = ui.painter_at(rect.expand(2.0));
-    let cx = rect.center().x - 4.0;
+    let cx = rect.center().x - 16.0;
 
+    // Fader track
     painter.rect_filled(
-        Rect::from_min_max(Pos2::new(cx - 2.0, track_top), Pos2::new(cx + 2.0, track_bottom)),
-        2.0,
+        Rect::from_min_max(Pos2::new(cx - 3.0, track_top), Pos2::new(cx + 3.0, track_bottom)),
+        3.0,
         theme::TRACK_BG,
     );
 
-    let meter_x = cx + 13.0;
-    let meter_bg = Rect::from_min_max(Pos2::new(meter_x - 2.0, track_top), Pos2::new(meter_x + 2.0, track_bottom));
-    painter.rect_filled(meter_bg, 2.0, theme::TRACK_BG);
+    // Live level meter (wider and spaced cleanly to the right of the fader)
+    let meter_x = rect.center().x + 16.0;
+    let meter_half_w = 5.0;
+    let meter_bg = Rect::from_min_max(
+        Pos2::new(meter_x - meter_half_w, track_top),
+        Pos2::new(meter_x + meter_half_w, track_bottom),
+    );
+    painter.rect_filled(meter_bg, 4.0, theme::TRACK_BG);
     let level = meter.clamp(0.0, 1.0);
     if level > 0.0 {
         let top = track_bottom - level * track_span;
         let color = if level > 0.95 { theme::MUTED_RED } else { accent };
-        painter.rect_filled(Rect::from_min_max(Pos2::new(meter_x - 2.0, top), meter_bg.max), 2.0, color);
+        painter.rect_filled(
+            Rect::from_min_max(Pos2::new(meter_x - meter_half_w, top), meter_bg.max),
+            4.0,
+            color,
+        );
     }
 
     let thumb_y = track_bottom - value.clamp(0.0, 1.0) * track_span;
     let thumb_rect = Rect::from_center_size(Pos2::new(cx, thumb_y), Vec2::new(thumb_w, thumb_h));
     let thumb_fill = if response.hovered() || response.dragged() { Color32::WHITE } else { theme::THUMB_BG };
-    painter.rect_filled(thumb_rect, 3.0, thumb_fill);
+    painter.rect_filled(thumb_rect, 4.0, thumb_fill);
     painter.line_segment(
-        [Pos2::new(thumb_rect.left() + 4.0, thumb_y), Pos2::new(thumb_rect.right() - 4.0, thumb_y)],
+        [Pos2::new(thumb_rect.left() + 5.0, thumb_y), Pos2::new(thumb_rect.right() - 5.0, thumb_y)],
         Stroke::new(1.5, Color32::from_rgb(130, 138, 158)),
     );
 
