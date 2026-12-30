@@ -1,5 +1,5 @@
 use crate::engine::{self, Controller, View};
-use crate::model::{group_sessions, peak_to_meter, AppGroup, ChannelKind, Edit, MixerConfig};
+use crate::model::{group_sessions, peak_to_meter, AppGroup, ChannelKind, Edit, MixerConfig, Settings};
 use crate::system;
 use crate::ui::channel_strip::{draw_channel_strip, StripProps};
 use crate::ui::channel_view::{draw_channel_detail, DetailProps};
@@ -18,6 +18,7 @@ pub struct AudioRouterApp {
     meter_display: HashMap<String, f32>,
     last_frame: Instant,
     show_settings: bool,
+    settings_draft: Option<Settings>,
     _hotkeys: Option<system::Hotkeys>,
     screenshot_path: Option<PathBuf>,
     rendered_frames: u8,
@@ -57,6 +58,7 @@ impl AudioRouterApp {
             meter_display: HashMap::new(),
             last_frame: Instant::now(),
             show_settings: false,
+            settings_draft: None,
             _hotkeys: hotkeys,
             screenshot_path,
             rendered_frames: 0,
@@ -228,53 +230,161 @@ impl AudioRouterApp {
     }
 
     fn draw_settings(&mut self, ctx: &egui::Context, palette: Palette, view: &View, edits: &mut Vec<Edit>) {
-        let mut open = self.show_settings;
+        // Subtle backdrop dim behind the centered dialog.
+        let screen_rect = ctx.screen_rect();
+        let backdrop_alpha = if palette.is_light { 75 } else { 125 };
+        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("settings_backdrop")))
+            .rect_filled(screen_rect, 0.0, egui::Color32::from_black_alpha(backdrop_alpha));
+
+        let saved = &view.config.settings;
+        let draft = self.settings_draft.get_or_insert_with(|| saved.clone());
+        let tray = system::has_tray();
+        let mut keep_open = self.show_settings;
+        let mut apply_clicked = false;
+        let mut close_clicked = false;
+
         egui::Window::new("Settings")
-            .open(&mut open)
+            .order(egui::Order::Foreground)
+            .open(&mut keep_open)
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::RIGHT_TOP, [-18.0, 70.0])
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .fixed_size([420.0, 0.0])
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(palette.bg_strip)
+                    .stroke(egui::Stroke::new(1.0, palette.border_subtle))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(18)),
+            )
             .show(ctx, |ui| {
-                let settings = &view.config.settings;
-                let mut light_theme = settings.light_theme;
-                if ui.checkbox(&mut light_theme, "Light theme").changed() {
-                    edits.push(Edit::SetLightTheme(light_theme));
-                }
-                let tray = system::has_tray();
-                let mut close_to_tray = settings.close_to_tray;
-                if ui
-                    .add_enabled(tray, egui::Checkbox::new(&mut close_to_tray, "Keep running in the system tray when closed"))
-                    .changed()
-                {
-                    edits.push(Edit::SetCloseToTray(close_to_tray));
-                }
-                let mut autostart = settings.start_with_windows;
-                if ui.checkbox(&mut autostart, "Start with Windows (minimized to tray)").changed() {
-                    edits.push(Edit::SetStartWithWindows(autostart));
-                }
-                let mut mic_monitor = settings.mic_monitor;
-                if ui
-                    .checkbox(&mut mic_monitor, "Monitor microphone level meter")
-                    .on_hover_text("Keeps a silent capture stream open while the window is visible (triggers the Windows mic-in-use indicator).")
-                    .changed()
-                {
-                    edits.push(Edit::SetMicMonitor(mic_monitor));
-                }
+                ui.label(RichText::new("APPEARANCE").size(10.5).strong().color(palette.text_muted));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Theme").size(13.0).color(palette.text_primary));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("Light")
+                                .size(12.0)
+                                .color(if draft.light_theme { palette.text_primary } else { palette.text_muted }),
+                        );
+                        toggle_switch(ui, palette, &mut draft.light_theme, true);
+                        ui.label(
+                            RichText::new("Dark")
+                                .size(12.0)
+                                .color(if !draft.light_theme { palette.text_primary } else { palette.text_muted }),
+                        );
+                    });
+                });
+
+                ui.add_space(14.0);
+                ui.separator();
                 ui.add_space(10.0);
+
+                ui.label(RichText::new("BEHAVIOR").size(10.5).strong().color(palette.text_muted));
+                ui.add_space(8.0);
+                settings_switch_row(
+                    ui,
+                    palette,
+                    "Close to system tray",
+                    "Keep Ping routing in the background when closed",
+                    &mut draft.close_to_tray,
+                    tray,
+                );
+                ui.add_space(10.0);
+                settings_switch_row(
+                    ui,
+                    palette,
+                    "Start with Windows",
+                    "Launch minimized to the system tray at login",
+                    &mut draft.start_with_windows,
+                    true,
+                );
+                ui.add_space(10.0);
+                settings_switch_row(
+                    ui,
+                    palette,
+                    "Monitor microphone meter",
+                    "Opens a silent capture stream while visible (triggers Windows mic icon)",
+                    &mut draft.mic_monitor,
+                    true,
+                );
+
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(10.0);
+
                 ui.label(RichText::new("GLOBAL HOTKEYS").size(10.5).strong().color(palette.text_muted));
-                egui::Grid::new("hotkey_grid").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+                ui.add_space(6.0);
+                egui::Grid::new("hotkey_grid").num_columns(2).spacing([20.0, 5.0]).show(ui, |ui| {
                     for (keys, action) in system::HOTKEYS {
-                        ui.label(RichText::new(*keys).monospace().size(11.0));
+                        ui.label(RichText::new(*keys).monospace().size(11.0).color(palette.text_primary));
                         ui.label(RichText::new(*action).size(11.0).color(palette.text_muted));
                         ui.end_row();
                     }
                 });
+
                 ui.add_space(10.0);
                 if let Some(path) = MixerConfig::config_path() {
-                    ui.label(RichText::new(format!("Config: {}", path.display())).size(10.0).color(palette.text_muted));
+                    ui.label(RichText::new(format!("Config: {}", path.display())).size(9.5).color(palette.text_muted));
                 }
+
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                let dirty = draft != saved;
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let apply_btn = egui::Button::new(
+                            RichText::new("Apply")
+                                .size(12.5)
+                                .strong()
+                                .color(if dirty { egui::Color32::WHITE } else { palette.text_muted }),
+                        )
+                        .fill(if dirty { palette.tab_active_bg } else { palette.bg_pill })
+                        .stroke(egui::Stroke::new(1.0, if dirty { palette.tab_active_bg } else { palette.border_subtle }))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .min_size(egui::vec2(78.0, 28.0));
+                        if ui.add_enabled(dirty, apply_btn).clicked() {
+                            apply_clicked = true;
+                        }
+
+                        let close_btn = egui::Button::new(
+                            RichText::new("Close").size(12.5).color(palette.text_primary),
+                        )
+                        .fill(palette.bg_pill)
+                        .stroke(egui::Stroke::new(1.0, palette.border_subtle))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .min_size(egui::vec2(78.0, 28.0));
+                        if ui.add(close_btn).clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
             });
-        self.show_settings = open;
+
+        if apply_clicked {
+            if let Some(draft) = self.settings_draft.clone() {
+                if draft.light_theme != saved.light_theme {
+                    edits.push(Edit::SetLightTheme(draft.light_theme));
+                }
+                if draft.close_to_tray != saved.close_to_tray {
+                    edits.push(Edit::SetCloseToTray(draft.close_to_tray));
+                }
+                if draft.start_with_windows != saved.start_with_windows {
+                    edits.push(Edit::SetStartWithWindows(draft.start_with_windows));
+                }
+                if draft.mic_monitor != saved.mic_monitor {
+                    edits.push(Edit::SetMicMonitor(draft.mic_monitor));
+                }
+            }
+        }
+
+        if close_clicked || !keep_open {
+            self.show_settings = false;
+            self.settings_draft = None;
+        }
     }
 
     fn handle_close_request(&mut self, ctx: &egui::Context, view: &View) {
@@ -347,6 +457,11 @@ impl eframe::App for AudioRouterApp {
                 let action = draw_header(ui, palette, &mut self.active_tab, &view.config.channels);
                 if action.settings_clicked {
                     self.show_settings = !self.show_settings;
+                    if self.show_settings {
+                        self.settings_draft = Some(view.config.settings.clone());
+                    } else {
+                        self.settings_draft = None;
+                    }
                 }
                 if action.add_aux_clicked {
                     edits.push(Edit::AddAux);
@@ -404,4 +519,57 @@ impl eframe::App for AudioRouterApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.ctl.shutdown();
     }
+}
+
+fn settings_switch_row(
+    ui: &mut egui::Ui,
+    palette: Palette,
+    title: &str,
+    description: &str,
+    value: &mut bool,
+    enabled: bool,
+) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            let color = if enabled { palette.text_primary } else { palette.text_muted };
+            ui.label(RichText::new(title).size(13.0).color(color));
+            ui.label(RichText::new(description).size(10.5).color(palette.text_muted));
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            toggle_switch(ui, palette, value, enabled);
+        });
+    });
+}
+
+fn toggle_switch(ui: &mut egui::Ui, palette: Palette, value: &mut bool, enabled: bool) -> egui::Response {
+    let desired = egui::vec2(38.0, 20.0);
+    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(desired, sense);
+    if enabled && response.clicked() {
+        *value = !*value;
+    }
+
+    let how_on = ui.ctx().animate_bool_responsive(response.id, *value);
+    let radius = rect.height() * 0.5;
+    let off_bg = palette.bg_pill;
+    let on_bg = palette.tab_active_bg;
+    let bg = egui::Color32::from_rgb(
+        (off_bg.r() as f32 + (on_bg.r() as f32 - off_bg.r() as f32) * how_on).round() as u8,
+        (off_bg.g() as f32 + (on_bg.g() as f32 - off_bg.g() as f32) * how_on).round() as u8,
+        (off_bg.b() as f32 + (on_bg.b() as f32 - off_bg.b() as f32) * how_on).round() as u8,
+    );
+    let alpha = if enabled { 1.0 } else { 0.45 };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        egui::CornerRadius::same(radius as u8),
+        bg.linear_multiply(alpha),
+        egui::Stroke::new(1.0, if *value { on_bg } else { palette.border_subtle }),
+        egui::StrokeKind::Inside,
+    );
+    let circle_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
+    let thumb_color = if *value { egui::Color32::WHITE } else { palette.text_muted };
+    painter.circle_filled(egui::pos2(circle_x, rect.center().y), radius - 3.0, thumb_color.linear_multiply(alpha));
+
+    response
 }
