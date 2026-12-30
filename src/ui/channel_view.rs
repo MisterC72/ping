@@ -4,44 +4,47 @@
 use crate::audio::Device;
 use crate::model::{endpoint_ids_match, AppGroup, ChannelKind, ChannelState, Edit, MixerConfig};
 use crate::ui::channel_strip::{horizontal_meter, truncate};
-use crate::ui::theme;
+use crate::ui::icons;
+use crate::ui::theme::Palette;
 use egui::{Color32, RichText, Stroke};
 
 pub struct DetailProps<'a> {
+    pub palette: Palette,
     pub channel: &'a ChannelState,
     pub config: &'a MixerConfig,
     pub devices: &'a [Device],
-    /// Apps routed to this channel, with their perceptual meter levels.
     pub apps: &'a [(AppGroup, f32)],
-    /// Every active app (for the "Add application" picker).
     pub all_apps: &'a [AppGroup],
     pub effective_device: Option<&'a str>,
 }
 
 pub fn draw_channel_detail(ui: &mut egui::Ui, props: DetailProps<'_>, edits: &mut Vec<Edit>) {
-    let DetailProps { channel, config, devices, apps, all_apps, effective_device } = props;
+    let DetailProps { palette, channel, config, devices, apps, all_apps, effective_device } = props;
     egui::ScrollArea::vertical().id_salt("channel_detail").show(ui, |ui| {
         if channel.kind != ChannelKind::Mic {
-            section(ui, "APPLICATIONS", |ui| app_list(ui, channel, config, apps, all_apps, edits));
+            section(ui, palette, "APPLICATIONS", |ui| {
+                app_list(ui, palette, channel, config, apps, all_apps, edits);
+            });
             ui.add_space(12.0);
         }
         section(
             ui,
+            palette,
             if channel.kind.is_input() { "INPUT DEVICE PRIORITY" } else { "OUTPUT DEVICE PRIORITY" },
-            |ui| device_priority(ui, channel, config, devices, effective_device, edits),
+            |ui| device_priority(ui, palette, channel, config, devices, effective_device, edits),
         );
     });
 }
 
-fn section(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+fn section(ui: &mut egui::Ui, palette: Palette, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::NONE
-        .fill(theme::BG_STRIP)
-        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .fill(palette.bg_strip)
+        .stroke(Stroke::new(1.0, palette.border_subtle))
         .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).size(11.0).strong().color(theme::TEXT_MUTED));
+            ui.label(RichText::new(title).size(11.0).strong().color(palette.text_muted));
             ui.add_space(8.0);
             add_contents(ui);
         });
@@ -49,18 +52,19 @@ fn section(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::
 
 fn app_list(
     ui: &mut egui::Ui,
+    palette: Palette,
     channel: &ChannelState,
     config: &MixerConfig,
     apps: &[(AppGroup, f32)],
     all_apps: &[AppGroup],
     edits: &mut Vec<Edit>,
 ) {
-    let accent = theme::channel_accent(channel.kind);
+    let accent = palette.channel_accent(channel.kind);
     if apps.is_empty() {
         ui.label(
             RichText::new("No applications are routed to this channel. Drag apps here in the Mixer, or add one below.")
                 .size(11.5)
-                .color(theme::TEXT_MUTED),
+                .color(palette.text_muted),
         );
     } else {
         for (app, meter) in apps {
@@ -75,7 +79,7 @@ fn app_list(
                                 RichText::new(truncate(&app.name, 26))
                                     .size(12.5)
                                     .strong()
-                                    .color(theme::TEXT_PRIMARY),
+                                    .color(palette.text_primary),
                             )
                             .truncate(),
                         )
@@ -86,7 +90,7 @@ fn app_list(
                             format!("{} · PID {}", app.key, app.pids[0])
                         };
                         ui.add(
-                            egui::Label::new(RichText::new(detail).size(9.5).color(theme::TEXT_MUTED))
+                            egui::Label::new(RichText::new(detail).size(9.5).color(palette.text_muted))
                                 .truncate(),
                         );
                     },
@@ -107,16 +111,16 @@ fn app_list(
                     egui::Label::new(
                         RichText::new(format!("{:>3}%", (volume * 100.0).round() as i32))
                             .size(11.0)
-                            .color(theme::TEXT_MUTED),
+                            .color(palette.text_muted),
                     ),
                 );
 
-                let mute_clicked = crate::ui::icons::speaker_button(
+                let mute_clicked = icons::speaker_button(
                     ui,
                     egui::vec2(28.0, 22.0),
-                    if muted { theme::MUTED_RED } else { theme::BG_PILL },
-                    Stroke::new(1.0, theme::BORDER_SUBTLE),
-                    if muted { Color32::WHITE } else { theme::TEXT_PRIMARY },
+                    if muted { palette.muted_red } else { palette.bg_pill },
+                    Stroke::new(1.0, palette.border_subtle),
+                    if muted { Color32::WHITE } else { palette.text_primary },
                     muted,
                     if muted { "Unmute app" } else { "Mute app" },
                 );
@@ -125,7 +129,7 @@ fn app_list(
                 }
 
                 ui.add_space(8.0);
-                horizontal_meter(ui, *meter, accent, 100.0);
+                horizontal_meter(ui, palette, *meter, accent, 100.0);
                 ui.add_space(8.0);
 
                 if ui.small_button("Unassign").clicked() {
@@ -147,7 +151,7 @@ fn app_list(
             .width(240.0)
             .show_ui(ui, |ui| {
                 if candidates.is_empty() {
-                    ui.label(RichText::new("No other active audio apps").color(theme::TEXT_MUTED));
+                    ui.label(RichText::new("No other active audio apps").color(palette.text_muted));
                 }
                 for app in candidates {
                     let current = config
@@ -162,13 +166,14 @@ fn app_list(
         ui.label(
             RichText::new("Routing is remembered per executable and re-applied automatically when the app starts.")
                 .size(10.5)
-                .color(theme::TEXT_MUTED),
+                .color(palette.text_muted),
         );
     });
 }
 
 fn device_priority(
     ui: &mut egui::Ui,
+    palette: Palette,
     channel: &ChannelState,
     config: &MixerConfig,
     devices: &[Device],
@@ -185,7 +190,7 @@ fn device_priority(
             "The channel uses the first connected device in this list. If none are connected, its apps follow the Windows default output."
         })
         .size(11.0)
-        .color(theme::TEXT_MUTED),
+        .color(palette.text_muted),
     );
     ui.add_space(8.0);
 
@@ -199,19 +204,19 @@ fn device_priority(
                 ui.label(
                     RichText::new(if index == 0 { "Primary".to_string() } else { format!("Fallback {index}") })
                         .size(10.5)
-                        .color(theme::TEXT_MUTED),
+                        .color(palette.text_muted),
                 );
                 ui.label(
                     RichText::new(config.device_name(id))
                         .size(12.0)
-                        .color(if connected { theme::TEXT_PRIMARY } else { theme::TEXT_MUTED }),
+                        .color(if connected { palette.text_primary } else { palette.text_muted }),
                 );
                 let (chip, color) = if active {
-                    ("• In use", theme::SUCCESS)
+                    ("• In use", palette.success)
                 } else if connected {
-                    ("Connected", theme::TEXT_MUTED)
+                    ("Connected", palette.text_muted)
                 } else {
-                    ("Disconnected", theme::WARNING)
+                    ("Disconnected", palette.warning)
                 };
                 ui.label(RichText::new(chip).size(10.5).color(color));
                 ui.horizontal(|ui| {
@@ -243,7 +248,7 @@ fn device_priority(
         .width(240.0)
         .show_ui(ui, |ui| {
             if available.is_empty() {
-                ui.label(RichText::new("No other connected devices").color(theme::TEXT_MUTED));
+                ui.label(RichText::new("No other connected devices").color(palette.text_muted));
             }
             for device in available {
                 if ui.selectable_label(false, &device.name).clicked() {

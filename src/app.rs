@@ -5,7 +5,7 @@ use crate::ui::channel_strip::{draw_channel_strip, StripProps};
 use crate::ui::channel_view::{draw_channel_detail, DetailProps};
 use crate::ui::chatmix::draw_chatmix;
 use crate::ui::header::{draw_header, ActiveTab};
-use crate::ui::theme;
+use crate::ui::theme::Palette;
 use egui::RichText;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -117,7 +117,7 @@ impl AudioRouterApp {
             .collect()
     }
 
-    fn draw_mixer(&self, ui: &mut egui::Ui, view: &View, groups: &[AppGroup], edits: &mut Vec<Edit>) {
+    fn draw_mixer(&self, ui: &mut egui::Ui, palette: Palette, view: &View, groups: &[AppGroup], edits: &mut Vec<Edit>) {
         let config = &view.config;
         let devices = &view.snapshot.devices;
         let available_w = ui.available_width();
@@ -146,6 +146,7 @@ impl AudioRouterApp {
             draw_channel_strip(
                 ui,
                 StripProps {
+                    palette,
                     channel,
                     config,
                     devices,
@@ -172,14 +173,14 @@ impl AudioRouterApp {
                 ui.add_space(chatmix_gap);
                 let total_w = ((strip_w + stroke_w) * count + spacing * (count - 1.0) - stroke_w).max(240.0);
                 let mut chatmix = config.chatmix;
-                if draw_chatmix(ui, &mut chatmix, total_w) {
+                if draw_chatmix(ui, palette, &mut chatmix, total_w) {
                     edits.push(Edit::ChatMix(chatmix));
                 }
             });
         });
     }
 
-    fn draw_channel_tab(&mut self, ui: &mut egui::Ui, view: &View, groups: &[AppGroup], channel_id: &str, edits: &mut Vec<Edit>) {
+    fn draw_channel_tab(&mut self, ui: &mut egui::Ui, palette: Palette, view: &View, groups: &[AppGroup], channel_id: &str, edits: &mut Vec<Edit>) {
         let config = &view.config;
         let Some(channel) = config.channel(channel_id) else {
             self.active_tab = ActiveTab::Mixer;
@@ -194,6 +195,7 @@ impl AudioRouterApp {
             draw_channel_strip(
                 ui,
                 StripProps {
+                    palette,
                     channel,
                     config,
                     devices: &view.snapshot.devices,
@@ -211,6 +213,7 @@ impl AudioRouterApp {
                 draw_channel_detail(
                     ui,
                     DetailProps {
+                        palette,
                         channel,
                         config,
                         devices: &view.snapshot.devices,
@@ -224,7 +227,7 @@ impl AudioRouterApp {
         });
     }
 
-    fn draw_settings(&mut self, ctx: &egui::Context, view: &View, edits: &mut Vec<Edit>) {
+    fn draw_settings(&mut self, ctx: &egui::Context, palette: Palette, view: &View, edits: &mut Vec<Edit>) {
         let mut open = self.show_settings;
         egui::Window::new("Settings")
             .open(&mut open)
@@ -233,6 +236,10 @@ impl AudioRouterApp {
             .anchor(egui::Align2::RIGHT_TOP, [-18.0, 70.0])
             .show(ctx, |ui| {
                 let settings = &view.config.settings;
+                let mut light_theme = settings.light_theme;
+                if ui.checkbox(&mut light_theme, "Light theme").changed() {
+                    edits.push(Edit::SetLightTheme(light_theme));
+                }
                 let tray = system::has_tray();
                 let mut close_to_tray = settings.close_to_tray;
                 if ui
@@ -254,17 +261,17 @@ impl AudioRouterApp {
                     edits.push(Edit::SetMicMonitor(mic_monitor));
                 }
                 ui.add_space(10.0);
-                ui.label(RichText::new("GLOBAL HOTKEYS").size(10.5).strong().color(theme::TEXT_MUTED));
+                ui.label(RichText::new("GLOBAL HOTKEYS").size(10.5).strong().color(palette.text_muted));
                 egui::Grid::new("hotkey_grid").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
                     for (keys, action) in system::HOTKEYS {
                         ui.label(RichText::new(*keys).monospace().size(11.0));
-                        ui.label(RichText::new(*action).size(11.0).color(theme::TEXT_MUTED));
+                        ui.label(RichText::new(*action).size(11.0).color(palette.text_muted));
                         ui.end_row();
                     }
                 });
                 ui.add_space(10.0);
                 if let Some(path) = MixerConfig::config_path() {
-                    ui.label(RichText::new(format!("Config: {}", path.display())).size(10.0).color(theme::TEXT_MUTED));
+                    ui.label(RichText::new(format!("Config: {}", path.display())).size(10.0).color(palette.text_muted));
                 }
             });
         self.show_settings = open;
@@ -317,26 +324,27 @@ impl AudioRouterApp {
 
 impl eframe::App for AudioRouterApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = theme::BG_WINDOW;
-        visuals.window_fill = theme::BG_STRIP;
-        visuals.widgets.noninteractive.bg_fill = theme::BG_STRIP;
-        visuals.selection.bg_fill = theme::TAB_ACTIVE_BG;
-        ctx.set_visuals(visuals);
-
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         let visible = !minimized && (!system::has_window() || system::window_visible());
         self.ctl.set_ui_visible(visible);
 
         let view = self.ctl.view();
+        let palette = Palette::for_mode(view.config.settings.light_theme);
+        let mut visuals = if palette.is_light { egui::Visuals::light() } else { egui::Visuals::dark() };
+        visuals.panel_fill = palette.bg_window;
+        visuals.window_fill = palette.bg_strip;
+        visuals.widgets.noninteractive.bg_fill = palette.bg_strip;
+        visuals.selection.bg_fill = palette.tab_active_bg;
+        ctx.set_visuals(visuals);
+
         let groups = group_sessions(&view.snapshot.sessions);
         self.update_meters(&view, &groups);
         let mut edits = Vec::new();
 
         egui::TopBottomPanel::top("sonar_header")
-            .frame(egui::Frame::NONE.fill(theme::BG_WINDOW).inner_margin(egui::Margin::symmetric(18, 10)))
+            .frame(egui::Frame::NONE.fill(palette.bg_window).inner_margin(egui::Margin::symmetric(18, 10)))
             .show(ctx, |ui| {
-                let action = draw_header(ui, &mut self.active_tab, &view.config.channels);
+                let action = draw_header(ui, palette, &mut self.active_tab, &view.config.channels);
                 if action.settings_clicked {
                     self.show_settings = !self.show_settings;
                 }
@@ -346,38 +354,38 @@ impl eframe::App for AudioRouterApp {
             });
 
         egui::TopBottomPanel::bottom("sonar_status")
-            .frame(egui::Frame::NONE.fill(theme::BG_STRIP_HEADER).inner_margin(egui::Margin::symmetric(18, 6)))
+            .frame(egui::Frame::NONE.fill(palette.bg_strip_header).inner_margin(egui::Margin::symmetric(18, 6)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let (dot, text) = match &view.error {
-                        Some(error) => (theme::MUTED_RED, format!("Audio error: {error}")),
-                        None => (theme::SUCCESS, view.status.clone()),
+                        Some(error) => (palette.muted_red, format!("Audio error: {error}")),
+                        None => (palette.success, view.status.clone()),
                     };
                     ui.label(RichText::new("•").size(14.0).color(dot));
-                    ui.label(RichText::new(text).size(11.0).color(theme::TEXT_MUTED));
+                    ui.label(RichText::new(text).size(11.0).color(palette.text_muted));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let mic_muted = view.config.mic().is_some_and(|m| m.muted);
                         if mic_muted {
-                            ui.label(RichText::new("MIC MUTED").size(10.5).strong().color(theme::MUTED_RED));
+                            ui.label(RichText::new("MIC MUTED").size(10.5).strong().color(palette.muted_red));
                         }
                         let updated = view
                             .last_refresh
                             .map(|t| format!("Auto-routing active · updated {}s ago", t.elapsed().as_secs()))
                             .unwrap_or_else(|| "Waiting for audio engine…".into());
-                        ui.label(RichText::new(updated).size(10.5).color(theme::TEXT_MUTED));
+                        ui.label(RichText::new(updated).size(10.5).color(palette.text_muted));
                     });
                 });
             });
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(theme::BG_WINDOW).inner_margin(egui::Margin::symmetric(18, 8)))
+            .frame(egui::Frame::NONE.fill(palette.bg_window).inner_margin(egui::Margin::symmetric(18, 8)))
             .show(ctx, |ui| match self.active_tab.clone() {
-                ActiveTab::Mixer => self.draw_mixer(ui, &view, &groups, &mut edits),
-                ActiveTab::Channel(id) => self.draw_channel_tab(ui, &view, &groups, &id, &mut edits),
+                ActiveTab::Mixer => self.draw_mixer(ui, palette, &view, &groups, &mut edits),
+                ActiveTab::Channel(id) => self.draw_channel_tab(ui, palette, &view, &groups, &id, &mut edits),
             });
 
         if self.show_settings {
-            self.draw_settings(ctx, &view, &mut edits);
+            self.draw_settings(ctx, palette, &view, &mut edits);
         }
 
         for edit in edits {
