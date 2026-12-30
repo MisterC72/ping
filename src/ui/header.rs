@@ -11,6 +11,7 @@ pub enum ActiveTab {
 pub struct HeaderAction {
     pub refresh_clicked: bool,
     pub settings_clicked: bool,
+    pub add_aux_clicked: bool,
 }
 
 pub fn draw_header(
@@ -20,22 +21,23 @@ pub fn draw_header(
 ) -> HeaderAction {
     let mut refresh_clicked = false;
     let mut settings_clicked = false;
+    let mut add_aux_clicked = false;
 
     ui.vertical(|ui| {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Sonar").size(16.0).strong().color(theme::TEXT_PRIMARY));
+            ui.label(RichText::new("Ping").size(18.0).strong().color(theme::TEXT_PRIMARY));
+            ui.add_space(6.0);
+            ui.label(RichText::new("audio router").size(11.0).color(theme::TEXT_MUTED));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let btn = egui::Button::new(
-                    RichText::new("↻  Refresh").size(12.0).color(theme::TEXT_PRIMARY),
-                )
-                .fill(theme::BG_PILL)
-                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                .corner_radius(egui::CornerRadius::same(6));
+                let btn = egui::Button::new(RichText::new("Refresh").size(12.0).color(theme::TEXT_PRIMARY))
+                    .fill(theme::BG_PILL)
+                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                    .corner_radius(egui::CornerRadius::same(6));
                 if ui.add(btn).clicked() {
                     refresh_clicked = true;
                 }
-                let settings = egui::Button::new(RichText::new("⚙  Settings").size(12.0).color(theme::TEXT_PRIMARY))
+                let settings = egui::Button::new(RichText::new("Settings").size(12.0).color(theme::TEXT_PRIMARY))
                     .fill(theme::BG_PILL)
                     .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
                     .corner_radius(egui::CornerRadius::same(6));
@@ -64,7 +66,6 @@ pub fn draw_header(
             .fill(if is_mixer { theme::TAB_ACTIVE_BG } else { Color32::TRANSPARENT })
             .corner_radius(egui::CornerRadius::same(6))
             .min_size(egui::vec2(64.0, 30.0));
-
             if ui.add(mixer_btn).clicked() {
                 *active_tab = ActiveTab::Mixer;
             }
@@ -88,17 +89,27 @@ pub fn draw_header(
                 .fill(if is_active { theme::TAB_ACTIVE_BG } else { Color32::TRANSPARENT })
                 .corner_radius(egui::CornerRadius::same(6))
                 .min_size(egui::vec2(56.0, 30.0));
-
                 if ui.add(tab_btn).clicked() {
                     *active_tab = ActiveTab::Channel(channel.id.clone());
                 }
                 ui.add_space(4.0);
             }
+
+            let add_btn = egui::Button::new(
+                RichText::new("+").size(16.0).strong().color(theme::TEXT_MUTED),
+            )
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+            .corner_radius(egui::CornerRadius::same(6))
+            .min_size(egui::vec2(30.0, 30.0));
+            if ui.add(add_btn).on_hover_text("Add aux channel").clicked() {
+                add_aux_clicked = true;
+            }
         });
         ui.add_space(6.0);
     });
 
-    HeaderAction { refresh_clicked, settings_clicked }
+    HeaderAction { refresh_clicked, settings_clicked, add_aux_clicked }
 }
 
 fn format_tab_name(name: &str) -> String {

@@ -111,14 +111,16 @@ fn app_list(
                     ),
                 );
 
-                let mute = egui::Button::new(
-                    RichText::new(if muted { "🔇" } else { "🔊" })
-                        .size(12.0)
-                        .color(if muted { Color32::WHITE } else { theme::TEXT_PRIMARY }),
-                )
-                .fill(if muted { theme::MUTED_RED } else { theme::BG_PILL })
-                .corner_radius(egui::CornerRadius::same(5));
-                if ui.add(mute).on_hover_text(if muted { "Unmute app" } else { "Mute app" }).clicked() {
+                let mute_clicked = crate::ui::icons::speaker_button(
+                    ui,
+                    egui::vec2(28.0, 22.0),
+                    if muted { theme::MUTED_RED } else { theme::BG_PILL },
+                    Stroke::new(1.0, theme::BORDER_SUBTLE),
+                    if muted { Color32::WHITE } else { theme::TEXT_PRIMARY },
+                    muted,
+                    if muted { "Unmute app" } else { "Mute app" },
+                );
+                if mute_clicked {
                     edits.push(Edit::AppMute(app.key.clone(), !muted));
                 }
 

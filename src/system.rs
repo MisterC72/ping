@@ -136,7 +136,7 @@ pub fn create_tray(controller: Controller) -> Result<(), String> {
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
-        .with_tooltip("Audio Router")
+        .with_tooltip("Ping")
         .with_icon(icon)
         .build()
         .map_err(|e| e.to_string())?;

@@ -6,7 +6,7 @@ use crate::ui::channel_view::{draw_channel_detail, DetailProps};
 use crate::ui::chatmix::draw_chatmix;
 use crate::ui::header::{draw_header, ActiveTab};
 use crate::ui::theme;
-use egui::{RichText, Stroke};
+use egui::RichText;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -121,10 +121,18 @@ impl AudioRouterApp {
         let config = &view.config;
         let devices = &view.snapshot.devices;
         let available_w = ui.available_width();
-        let aux_col_w = 175.0_f32;
+        let available_h = ui.available_height();
         let spacing = 2.0_f32;
         let count = config.channels.len().max(1) as f32;
-        let strip_w = ((available_w - aux_col_w - spacing * count) / count).clamp(175.0, 225.0);
+        let strip_w = ((available_w - spacing * (count - 1.0)) / count).clamp(180.0, 260.0);
+
+        // Allocate vertical space uniformly across every column; ChatMix sits
+        // in its own bar below the mixer so all faders and boxes line up.
+        let chatmix_h = 64.0_f32;
+        let chatmix_gap = 8.0_f32;
+        let strip_fixed_overhead = 222.0_f32; // header + device row + volume label + mute + labels + margins
+        let apps_height = 104.0_f32;
+        let fader_height = (available_h - strip_fixed_overhead - apps_height - chatmix_h - chatmix_gap - 8.0).clamp(150.0, 420.0);
 
         let strip = |ui: &mut egui::Ui, channel_id: &str, edits: &mut Vec<Edit>| {
             let Some(channel) = config.channel(channel_id) else { return };
@@ -143,57 +151,28 @@ impl AudioRouterApp {
                     effective_device: view.effective_device(channel_id),
                     meter: self.meter(channel_id),
                     width: strip_w,
+                    fader_height,
+                    apps_height,
                 },
                 edits,
             );
         };
 
         egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = spacing;
-                strip(ui, &config.master().id, edits);
+            ui.vertical(|ui| {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = spacing;
+                    for channel in &config.channels {
+                        strip(ui, &channel.id, edits);
+                    }
+                });
 
-                let game = config.channels.iter().find(|c| c.kind == ChannelKind::Game);
-                let chat = config.channels.iter().find(|c| c.kind == ChannelKind::Chat);
-                if let (Some(game), Some(chat)) = (game, chat) {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = spacing;
-                            strip(ui, &game.id, edits);
-                            strip(ui, &chat.id, edits);
-                        });
-                        let mut chatmix = config.chatmix;
-                        if draw_chatmix(ui, &mut chatmix, strip_w * 2.0 + spacing) {
-                            edits.push(Edit::ChatMix(chatmix));
-                        }
-                    });
+                ui.add_space(chatmix_gap);
+                let total_w = (strip_w * count + spacing * (count - 1.0)).max(240.0);
+                let mut chatmix = config.chatmix;
+                if draw_chatmix(ui, &mut chatmix, total_w) {
+                    edits.push(Edit::ChatMix(chatmix));
                 }
-
-                for channel in config
-                    .channels
-                    .iter()
-                    .filter(|c| !matches!(c.kind, ChannelKind::Master | ChannelKind::Game | ChannelKind::Chat))
-                {
-                    strip(ui, &channel.id, edits);
-                }
-
-                egui::Frame::NONE
-                    .fill(theme::BG_AUX_PANEL)
-                    .stroke(Stroke::new(1.0, theme::BG_WINDOW))
-                    .show(ui, |ui| {
-                        ui.set_min_size(egui::vec2(aux_col_w, 505.0));
-                        ui.centered_and_justified(|ui| {
-                            let button = egui::Button::new(RichText::new("+  Add aux channel").size(12.5).color(theme::TEXT_PRIMARY))
-                                .fill(theme::BG_STRIP)
-                                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                                .corner_radius(egui::CornerRadius::same(6))
-                                .min_size(egui::vec2(142.0, 32.0));
-                            if ui.add(button).clicked() {
-                                edits.push(Edit::AddAux);
-                            }
-                        });
-                    });
             });
         });
     }
@@ -220,6 +199,8 @@ impl AudioRouterApp {
                     effective_device: view.effective_device(channel_id),
                     meter: self.meter(channel_id),
                     width: 250.0,
+                    fader_height: 240.0,
+                    apps_height: 112.0,
                 },
                 edits,
             );
@@ -353,6 +334,9 @@ impl eframe::App for AudioRouterApp {
                 if action.settings_clicked {
                     self.show_settings = !self.show_settings;
                 }
+                if action.add_aux_clicked {
+                    edits.push(Edit::AddAux);
+                }
             });
 
         egui::TopBottomPanel::bottom("sonar_status")
@@ -368,7 +352,7 @@ impl eframe::App for AudioRouterApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let mic_muted = view.config.mic().is_some_and(|m| m.muted);
                         if mic_muted {
-                            ui.label(RichText::new("🎤 MIC MUTED").size(10.5).strong().color(theme::MUTED_RED));
+                            ui.label(RichText::new("MIC MUTED").size(10.5).strong().color(theme::MUTED_RED));
                         }
                         let updated = view
                             .last_refresh

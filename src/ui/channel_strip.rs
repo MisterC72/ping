@@ -1,6 +1,6 @@
 use crate::audio::Device;
 use crate::model::{endpoint_ids_match, AppGroup, ChannelKind, ChannelState, Edit, MixerConfig};
-use crate::ui::theme;
+use crate::ui::{icons, theme};
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
 #[derive(Clone)]
@@ -17,12 +17,13 @@ pub struct StripProps<'a> {
     /// Perceptual meter level 0..1.
     pub meter: f32,
     pub width: f32,
+    pub fader_height: f32,
+    pub apps_height: f32,
 }
 
 pub fn draw_channel_strip(ui: &mut egui::Ui, props: StripProps<'_>, edits: &mut Vec<Edit>) {
-    let StripProps { channel, config, devices, apps, effective_device, meter, width } = props;
+    let StripProps { channel, config, devices, apps, effective_device, meter, width, fader_height, apps_height } = props;
     let accent = theme::channel_accent(channel.kind);
-    let icon = theme::channel_icon(channel.kind);
     let is_master = channel.kind == ChannelKind::Master;
 
     egui::Frame::NONE
@@ -31,84 +32,88 @@ pub fn draw_channel_strip(ui: &mut egui::Ui, props: StripProps<'_>, edits: &mut 
         .show(ui, |ui| {
             ui.set_width(width);
             ui.vertical(|ui| {
-                // 1. Header
+                // 1. Channel header
                 egui::Frame::NONE
                     .fill(theme::BG_STRIP_HEADER)
-                    .inner_margin(egui::Margin::symmetric(12, 9))
+                    .inner_margin(egui::Margin::symmetric(12, 10))
                     .show(ui, |ui| {
                         ui.set_width(width - 24.0);
                         ui.horizontal(|ui| {
-                            ui.add_space(18.0);
                             ui.with_layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
-                                ui.label(RichText::new(format!("{icon}  {}", channel.name)).size(13.5).strong().color(accent));
+                                ui.horizontal(|ui| {
+                                    icons::channel_icon(ui, channel.kind, accent, 16.0);
+                                    ui.add_space(6.0);
+                                    ui.label(RichText::new(&channel.name).size(13.5).strong().color(accent));
+                                });
                             });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if matches!(channel.kind, ChannelKind::Aux(_)) {
+                            if matches!(channel.kind, ChannelKind::Aux(_)) {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if ui
-                                        .small_button(RichText::new("×").size(12.0).color(theme::TEXT_MUTED))
+                                        .small_button(RichText::new("×").size(13.0).color(theme::TEXT_MUTED))
                                         .on_hover_text("Remove aux channel")
                                         .clicked()
                                     {
                                         edits.push(Edit::RemoveAux(channel.id.clone()));
                                     }
-                                }
-                            });
+                                });
+                            }
                         });
                     });
 
-                // 2. Presets row
-                egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 7)).show(ui, |ui| {
+                // 2. Device row (no redundant Presets row until EQ/DSP exists)
+                egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
                     ui.set_width(width - 20.0);
                     if is_master {
-                        ui.label(RichText::new("PRESETS").size(10.5).color(theme::TEXT_MUTED));
+                        let default_name = devices
+                            .iter()
+                            .find(|d| !d.is_capture && d.is_default)
+                            .map(|d| d.name.as_str())
+                            .unwrap_or("Windows default");
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Default: {}", truncate(default_name, 22)))
+                                    .size(10.5)
+                                    .color(theme::TEXT_MUTED),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(format!("Unrouted apps play on: {default_name}"));
                     } else {
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new(format!("{icon}  {}", channel.preset))
-                                    .size(11.5)
-                                    .strong()
-                                    .color(theme::TEXT_PRIMARY),
-                            );
-                        });
+                        device_row(ui, channel, config, devices, effective_device, width - 20.0, edits);
                     }
                 });
                 h_divider(ui, width);
 
-                // 3. Device row
-                egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 7)).show(ui, |ui| {
-                    ui.set_width(width - 20.0);
-                    if is_master {
-                        ui.label(RichText::new("DEVICES").size(10.5).color(theme::TEXT_MUTED));
-                    } else {
-                        device_row(ui, channel, config, devices, effective_device, width, edits);
-                    }
-                });
-                h_divider(ui, width);
-
-                // 4. Fader + meter + mute
+                // 3. Fader + live meter + volume readout + mute
                 ui.add_space(16.0);
                 ui.vertical_centered(|ui| {
                     let mut volume = channel.volume;
-                    if vertical_fader(ui, &mut volume, meter, accent, 200.0) {
+                    if vertical_fader(ui, &mut volume, meter, accent, fader_height) {
                         edits.push(Edit::ChannelVolume(channel.id.clone(), volume));
                     }
-                    ui.add_space(12.0);
-                    let mute_btn = egui::Button::new(
-                        RichText::new(if channel.muted { "🔇" } else { "🔊" })
-                            .size(13.0)
-                            .color(if channel.muted { Color32::WHITE } else { theme::TEXT_PRIMARY }),
-                    )
-                    .fill(if channel.muted { theme::MUTED_RED } else { theme::BG_PILL })
-                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                    .corner_radius(egui::CornerRadius::same(5))
-                    .min_size(egui::vec2(30.0, 26.0));
-                    if ui.add(mute_btn).on_hover_text(if channel.muted { "Unmute" } else { "Mute" }).clicked() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("{}%", (channel.volume * 100.0).round() as i32))
+                            .size(11.0)
+                            .color(if channel.muted { theme::MUTED_RED } else { theme::TEXT_MUTED }),
+                    );
+                    ui.add_space(8.0);
+                    let mute_clicked = icons::speaker_button(
+                        ui,
+                        Vec2::new(34.0, 26.0),
+                        if channel.muted { theme::MUTED_RED } else { theme::BG_PILL },
+                        Stroke::new(1.0, theme::BORDER_SUBTLE),
+                        if channel.muted { Color32::WHITE } else { theme::TEXT_PRIMARY },
+                        channel.muted,
+                        if channel.muted { "Unmute" } else { "Mute" },
+                    );
+                    if mute_clicked {
                         edits.push(Edit::ChannelMute(channel.id.clone(), !channel.muted));
                     }
                 });
                 ui.add_space(12.0);
 
-                // 5. Apps box (drop target)
+                // 4. Apps box (drop target)
                 egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
                     ui.set_width(width - 20.0);
                     ui.label(
@@ -117,7 +122,7 @@ pub fn draw_channel_strip(ui: &mut egui::Ui, props: StripProps<'_>, edits: &mut 
                             .color(theme::TEXT_MUTED),
                     );
                     ui.add_space(5.0);
-                    apps_box(ui, channel, config, apps, width, edits);
+                    apps_box(ui, channel, config, apps, width - 20.0, apps_height, edits);
                 });
             });
         });
@@ -129,7 +134,7 @@ fn device_row(
     config: &MixerConfig,
     devices: &[Device],
     effective_device: Option<&str>,
-    width: f32,
+    inner_width: f32,
     edits: &mut Vec<Edit>,
 ) {
     let capture = channel.kind.is_input();
@@ -145,10 +150,10 @@ fn device_row(
     };
 
     ui.horizontal(|ui| {
-        let combo_w = (width - if on_fallback { 86.0 } else { 68.0 }).max(80.0);
+        let combo_w = (inner_width - if on_fallback { 22.0 } else { 0.0 }).max(80.0);
         egui::ComboBox::from_id_salt(("dev_pick", &channel.id))
             .width(combo_w)
-            .selected_text(RichText::new(truncate(&selected_name, 20)).size(11.0).color(theme::TEXT_PRIMARY))
+            .selected_text(RichText::new(truncate(&selected_name, 22)).size(11.0).color(theme::TEXT_PRIMARY))
             .show_ui(ui, |ui| {
                 for device in &candidates {
                     let is_selected = channel.device_id.as_deref().is_some_and(|id| endpoint_ids_match(&device.id, id));
@@ -161,16 +166,9 @@ fn device_row(
             .on_hover_text(&selected_name);
         if on_fallback {
             let primary = channel.device_id.as_deref().map(|id| config.device_name(id)).unwrap_or_default();
-            ui.label(RichText::new("⤵").size(12.0).color(theme::WARNING))
+            ui.label(RichText::new("!").size(12.0).strong().color(theme::WARNING))
                 .on_hover_text(format!("{primary} is unavailable — using fallback"));
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                RichText::new(format!("{}%", (channel.volume * 100.0).round() as i32))
-                    .size(10.5)
-                    .color(theme::TEXT_MUTED),
-            );
-        });
     });
 }
 
@@ -179,21 +177,27 @@ fn apps_box(
     channel: &ChannelState,
     config: &MixerConfig,
     apps: &[AppGroup],
-    width: f32,
+    inner_width: f32,
+    box_height: f32,
     edits: &mut Vec<Edit>,
 ) {
     let is_master = channel.kind == ChannelKind::Master;
     let accepts_drop = channel.kind.is_routable() || is_master;
-    let box_height = 102.0;
+    let is_dragging = accepts_drop && egui::DragAndDrop::has_payload_of_type::<DraggedApp>(ui.ctx());
+    let border_color = if is_dragging {
+        theme::channel_accent(channel.kind).linear_multiply(0.85)
+    } else {
+        theme::BORDER_SUBTLE
+    };
 
     let (_, dropped) = ui.dnd_drop_zone::<DraggedApp, ()>(
         egui::Frame::NONE
             .fill(theme::BG_APPS_BOX)
-            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+            .stroke(Stroke::new(if is_dragging { 1.5 } else { 1.0 }, border_color))
             .corner_radius(egui::CornerRadius::same(6))
             .inner_margin(egui::Margin::same(6)),
         |ui| {
-            ui.set_min_size(egui::vec2(width - 34.0, box_height));
+            ui.set_min_size(egui::vec2((inner_width - 14.0).max(60.0), box_height));
             egui::ScrollArea::vertical()
                 .id_salt(("apps_scroll", &channel.id))
                 .max_height(box_height)
@@ -240,7 +244,7 @@ fn app_pill(ui: &mut egui::Ui, channel: &ChannelState, config: &MixerConfig, app
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         let muted = config.app_muted.contains(&app.key);
-                        let label = RichText::new(truncate(&app.name, 16)).size(11.0);
+                        let label = RichText::new(truncate(&app.name, 18)).size(11.0);
                         ui.label(if muted { label.color(theme::TEXT_MUTED).strikethrough() } else { label.color(theme::TEXT_PRIMARY) });
                         if app.pids.len() > 1 {
                             ui.label(RichText::new(format!("×{}", app.pids.len())).size(9.5).color(theme::TEXT_MUTED));
@@ -314,14 +318,12 @@ pub fn vertical_fader(ui: &mut egui::Ui, value: &mut f32, meter: f32, accent: Co
     let painter = ui.painter_at(rect.expand(2.0));
     let cx = rect.center().x - 4.0;
 
-    // Track
     painter.rect_filled(
         Rect::from_min_max(Pos2::new(cx - 2.0, track_top), Pos2::new(cx + 2.0, track_bottom)),
         2.0,
         theme::TRACK_BG,
     );
 
-    // Meter (right of the track)
     let meter_x = cx + 13.0;
     let meter_bg = Rect::from_min_max(Pos2::new(meter_x - 2.0, track_top), Pos2::new(meter_x + 2.0, track_bottom));
     painter.rect_filled(meter_bg, 2.0, theme::TRACK_BG);
@@ -332,7 +334,6 @@ pub fn vertical_fader(ui: &mut egui::Ui, value: &mut f32, meter: f32, accent: Co
         painter.rect_filled(Rect::from_min_max(Pos2::new(meter_x - 2.0, top), meter_bg.max), 2.0, color);
     }
 
-    // Thumb
     let thumb_y = track_bottom - value.clamp(0.0, 1.0) * track_span;
     let thumb_rect = Rect::from_center_size(Pos2::new(cx, thumb_y), Vec2::new(thumb_w, thumb_h));
     let thumb_fill = if response.hovered() || response.dragged() { Color32::WHITE } else { theme::THUMB_BG };

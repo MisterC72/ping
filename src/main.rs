@@ -35,14 +35,14 @@ fn main() {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1260.0, 800.0])
             .with_min_inner_size([960.0, 680.0])
-            .with_title("Sonar — Audio Router")
+            .with_title("Ping")
             .with_icon(Arc::new(icon))
             .with_visible(!minimized),
         ..Default::default()
     };
 
     if let Err(error) = eframe::run_native(
-        "Sonar — Audio Router",
+        "Ping",
         options,
         Box::new(move |cc| Ok(Box::new(AudioRouterApp::new(cc, screenshot, minimized)))),
     ) {
