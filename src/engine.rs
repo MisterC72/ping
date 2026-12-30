@@ -8,7 +8,7 @@
 use crate::audio::{self, MeterCache, Peaks, Snapshot};
 use crate::model::{endpoint_ids_match, group_sessions, resolve_device, ChannelKind, Edit, MixerConfig};
 use crate::system;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -138,8 +138,6 @@ pub fn start(config: MixerConfig, ctx: egui::Context, ui_visible: bool) -> Contr
         ui_visible: visible.clone(),
         ctx: ctx.clone(),
         cache: MeterCache::default(),
-        cache_pids: HashSet::new(),
-        cache_devices: HashSet::new(),
         routes: HashMap::new(),
         applied_volumes: HashMap::new(),
         applied_mic: None,
@@ -162,8 +160,6 @@ struct Engine {
     ui_visible: Arc<AtomicBool>,
     ctx: egui::Context,
     cache: MeterCache,
-    cache_pids: HashSet<u32>,
-    cache_devices: HashSet<String>,
     /// Actual persisted route per pid (from the last enumeration plus our own writes).
     routes: HashMap<u32, Option<String>>,
     applied_volumes: HashMap<u32, (f32, bool)>,
@@ -237,21 +233,18 @@ impl Engine {
     fn refresh(&mut self) {
         match audio::enumerate() {
             Ok(snapshot) => {
-                let pids: HashSet<u32> = snapshot.sessions.iter().map(|s| s.process_id).collect();
-                let devices: HashSet<String> = snapshot.devices.iter().map(|d| d.id.clone()).collect();
+                let pids: Vec<u32> = snapshot.sessions.iter().map(|s| s.process_id).collect();
                 // The enumeration's persisted routes are the source of truth, so
                 // external changes (e.g. Windows Settings) get corrected.
                 self.routes = snapshot.sessions.iter().map(|s| (s.process_id, s.device_id.clone())).collect();
                 self.applied_volumes.retain(|pid, _| pids.contains(pid));
-                if pids != self.cache_pids || devices != self.cache_devices {
-                    if let Err(e) = self.cache.rebuild() {
-                        self.lock().status = e;
-                    }
-                    self.cache_pids = pids;
-                    self.cache_devices = devices;
-                    // New session objects: re-apply volumes to everything we manage.
-                    self.applied_volumes.clear();
+                // Rebuild every refresh so sessions that moved devices or restarted
+                // under the same PID (common in Chrome/Edge) always have live meter
+                // and volume handles.
+                if let Err(e) = self.cache.rebuild() {
+                    self.lock().status = e;
                 }
+                self.applied_volumes.clear();
                 let mut s = self.lock();
                 if s.config.ensure_default_devices(&snapshot.devices) {
                     s.config_dirty = true;
@@ -369,6 +362,21 @@ impl Engine {
                     match audio::set_device_volume(&device, mic.volume, mic.muted) {
                         Ok(()) => self.applied_mic = Some((device.clone(), mic.volume, mic.muted)),
                         Err(e) => errors.push(format!("Microphone: {e}")),
+                    }
+                }
+            }
+        }
+
+        if !routed.is_empty() {
+            // Re-cache right away so the newly moved session on the target device
+            // gets live meter and volume handles immediately.
+            let _ = self.cache.rebuild();
+            self.applied_volumes.clear();
+            for group in &groups {
+                if let Some((level, muted)) = config.app_gain(&group.key) {
+                    for pid in &group.pids {
+                        self.set_volume(*pid, level, muted);
+                        self.applied_volumes.insert(*pid, (level, muted));
                     }
                 }
             }
