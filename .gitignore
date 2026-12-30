@@ -1,0 +1,6 @@
+/target
+*.png
+*.pdb
+.vs/
+.vscode/
+Thumbs.db

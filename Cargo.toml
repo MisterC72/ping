@@ -1,0 +1,26 @@
+[package]
+name = "audio-router"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "audio_router"
+path = "src/lib.rs"
+
+[[bin]]
+name = "audio-router"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31", features = ["__screenshot"] }
+egui = "0.31"
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+strip = true
+lto = true
