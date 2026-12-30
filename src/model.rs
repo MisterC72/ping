@@ -78,6 +78,8 @@ pub struct Settings {
     pub start_with_windows: bool,
     pub mic_monitor: bool,
     pub light_theme: bool,
+    pub show_chatmix: bool,
+    pub show_mic: bool,
 }
 
 impl Default for Settings {
@@ -87,6 +89,8 @@ impl Default for Settings {
             start_with_windows: false,
             mic_monitor: false,
             light_theme: false,
+            show_chatmix: true,
+            show_mic: true,
         }
     }
 }
@@ -152,6 +156,8 @@ pub enum Edit {
     SetStartWithWindows(bool),
     SetMicMonitor(bool),
     SetLightTheme(bool),
+    SetShowChatMix(bool),
+    SetShowMic(bool),
 }
 
 impl MixerConfig {
@@ -393,6 +399,8 @@ impl MixerConfig {
             Edit::SetStartWithWindows(value) => self.settings.start_with_windows = *value,
             Edit::SetMicMonitor(value) => self.settings.mic_monitor = *value,
             Edit::SetLightTheme(value) => self.settings.light_theme = *value,
+            Edit::SetShowChatMix(value) => self.settings.show_chatmix = *value,
+            Edit::SetShowMic(value) => self.settings.show_mic = *value,
         }
     }
 }

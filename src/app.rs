@@ -122,21 +122,29 @@ impl AudioRouterApp {
     fn draw_mixer(&self, ui: &mut egui::Ui, palette: Palette, view: &View, groups: &[AppGroup], edits: &mut Vec<Edit>) {
         let config = &view.config;
         let devices = &view.snapshot.devices;
+        let show_mic = config.settings.show_mic;
+        let show_chatmix = config.settings.show_chatmix;
+        let visible_channels: Vec<_> = config
+            .channels
+            .iter()
+            .filter(|c| show_mic || c.kind != ChannelKind::Mic)
+            .collect();
+
         let available_w = ui.available_width();
         let available_h = ui.available_height();
-        let spacing = 2.0_f32;
+        let spacing = 10.0_f32;
         let stroke_w = 2.0_f32; // 1px left + 1px right border on each strip frame
-        let count = config.channels.len().max(1) as f32;
+        let count = visible_channels.len().max(1) as f32;
         let safety = 4.0_f32;
-        let strip_w = ((available_w - safety - stroke_w * count - spacing * (count - 1.0)) / count).clamp(180.0, 260.0);
+        let strip_w = ((available_w - safety - stroke_w * count - spacing * (count - 1.0)) / count).clamp(180.0, 280.0);
 
         // Allocate vertical space uniformly across every column; ChatMix sits
         // in its own bar below the mixer so all faders and boxes line up.
-        let chatmix_h = 64.0_f32;
-        let chatmix_gap = 8.0_f32;
+        let chatmix_h = if show_chatmix { 64.0_f32 } else { 0.0 };
+        let chatmix_gap = if show_chatmix { 10.0_f32 } else { 0.0 };
         let strip_fixed_overhead = 222.0_f32; // header + device row + volume label + mute + labels + margins
         let apps_height = 104.0_f32;
-        let fader_height = (available_h - strip_fixed_overhead - apps_height - chatmix_h - chatmix_gap - 8.0).clamp(150.0, 420.0);
+        let fader_height = (available_h - strip_fixed_overhead - apps_height - chatmix_h - chatmix_gap - 8.0).clamp(150.0, 460.0);
 
         let strip = |ui: &mut egui::Ui, channel_id: &str, edits: &mut Vec<Edit>| {
             let Some(channel) = config.channel(channel_id) else { return };
@@ -167,16 +175,18 @@ impl AudioRouterApp {
             ui.vertical(|ui| {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = spacing;
-                    for channel in &config.channels {
+                    for channel in &visible_channels {
                         strip(ui, &channel.id, edits);
                     }
                 });
 
-                ui.add_space(chatmix_gap);
-                let total_w = ((strip_w + stroke_w) * count + spacing * (count - 1.0) - stroke_w).max(240.0);
-                let mut chatmix = config.chatmix;
-                if draw_chatmix(ui, palette, &mut chatmix, total_w) {
-                    edits.push(Edit::ChatMix(chatmix));
+                if show_chatmix {
+                    ui.add_space(chatmix_gap);
+                    let total_w = ((strip_w + stroke_w) * count + spacing * (count - 1.0) - stroke_w).max(240.0);
+                    let mut chatmix = config.chatmix;
+                    if draw_chatmix(ui, palette, &mut chatmix, total_w) {
+                        edits.push(Edit::ChatMix(chatmix));
+                    }
                 }
             });
         });
@@ -276,6 +286,25 @@ impl AudioRouterApp {
                         );
                     });
                 });
+
+                ui.add_space(10.0);
+                settings_switch_row(
+                    ui,
+                    palette,
+                    "Show ChatMix bar",
+                    "Display the Game / Chat balance slider below the mixer",
+                    &mut draft.show_chatmix,
+                    true,
+                );
+                ui.add_space(10.0);
+                settings_switch_row(
+                    ui,
+                    palette,
+                    "Show Mic channel",
+                    "Display the Microphone strip and tab in the mixer",
+                    &mut draft.show_mic,
+                    true,
+                );
 
                 ui.add_space(14.0);
                 ui.separator();
@@ -378,6 +407,15 @@ impl AudioRouterApp {
                 if draft.mic_monitor != saved.mic_monitor {
                     edits.push(Edit::SetMicMonitor(draft.mic_monitor));
                 }
+                if draft.show_chatmix != saved.show_chatmix {
+                    edits.push(Edit::SetShowChatMix(draft.show_chatmix));
+                }
+                if draft.show_mic != saved.show_mic {
+                    edits.push(Edit::SetShowMic(draft.show_mic));
+                    if !draft.show_mic && matches!(&self.active_tab, ActiveTab::Channel(id) if id == "mic") {
+                        self.active_tab = ActiveTab::Mixer;
+                    }
+                }
             }
         }
 
@@ -454,7 +492,7 @@ impl eframe::App for AudioRouterApp {
         egui::TopBottomPanel::top("sonar_header")
             .frame(egui::Frame::NONE.fill(palette.bg_window).inner_margin(egui::Margin::symmetric(18, 10)))
             .show(ctx, |ui| {
-                let action = draw_header(ui, palette, &mut self.active_tab, &view.config.channels);
+                let action = draw_header(ui, palette, &mut self.active_tab, &view.config.channels, view.config.settings.show_mic);
                 if action.settings_clicked {
                     self.show_settings = !self.show_settings;
                     if self.show_settings {

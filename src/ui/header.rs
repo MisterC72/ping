@@ -1,4 +1,4 @@
-use crate::model::ChannelState;
+use crate::model::{ChannelKind, ChannelState};
 use crate::ui::theme::Palette;
 use egui::{Color32, RichText, Stroke};
 
@@ -18,6 +18,7 @@ pub fn draw_header(
     palette: Palette,
     active_tab: &mut ActiveTab,
     channels: &[ChannelState],
+    show_mic: bool,
 ) -> HeaderAction {
     let mut settings_clicked = false;
     let mut add_aux_clicked = false;
@@ -67,7 +68,7 @@ pub fn draw_header(
             ui.add_space(6.0);
 
             for channel in channels {
-                if channel.id == "master" {
+                if channel.id == "master" || (!show_mic && channel.kind == ChannelKind::Mic) {
                     continue;
                 }
                 let is_active = matches!(active_tab, ActiveTab::Channel(ref id) if id == &channel.id);

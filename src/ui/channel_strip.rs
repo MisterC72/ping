@@ -29,13 +29,15 @@ pub fn draw_channel_strip(ui: &mut egui::Ui, props: StripProps<'_>, edits: &mut 
 
     egui::Frame::NONE
         .fill(palette.bg_strip)
-        .stroke(Stroke::new(1.0, palette.bg_window))
+        .stroke(Stroke::new(1.0, palette.border_subtle))
+        .corner_radius(egui::CornerRadius::same(8))
         .show(ui, |ui| {
             ui.set_width(width);
             ui.vertical(|ui| {
                 // 1. Channel header
                 egui::Frame::NONE
                     .fill(palette.bg_strip_header)
+                    .corner_radius(egui::CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 })
                     .inner_margin(egui::Margin::symmetric(12, 10))
                     .show(ui, |ui| {
                         ui.set_width(width - 24.0);
