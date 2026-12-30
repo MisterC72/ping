@@ -327,10 +327,6 @@ impl eframe::App for AudioRouterApp {
             .frame(egui::Frame::NONE.fill(theme::BG_WINDOW).inner_margin(egui::Margin::symmetric(18, 10)))
             .show(ctx, |ui| {
                 let action = draw_header(ui, &mut self.active_tab, &view.config.channels);
-                if action.refresh_clicked {
-                    self.ctl.refresh();
-                    self.ctl.set_status("Refreshing…");
-                }
                 if action.settings_clicked {
                     self.show_settings = !self.show_settings;
                 }

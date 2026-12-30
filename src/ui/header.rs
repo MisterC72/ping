@@ -9,7 +9,6 @@ pub enum ActiveTab {
 }
 
 pub struct HeaderAction {
-    pub refresh_clicked: bool,
     pub settings_clicked: bool,
     pub add_aux_clicked: bool,
 }
@@ -19,7 +18,6 @@ pub fn draw_header(
     active_tab: &mut ActiveTab,
     channels: &[ChannelState],
 ) -> HeaderAction {
-    let mut refresh_clicked = false;
     let mut settings_clicked = false;
     let mut add_aux_clicked = false;
 
@@ -30,13 +28,6 @@ pub fn draw_header(
             ui.add_space(6.0);
             ui.label(RichText::new("audio router").size(11.0).color(theme::TEXT_MUTED));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let btn = egui::Button::new(RichText::new("Refresh").size(12.0).color(theme::TEXT_PRIMARY))
-                    .fill(theme::BG_PILL)
-                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                    .corner_radius(egui::CornerRadius::same(6));
-                if ui.add(btn).clicked() {
-                    refresh_clicked = true;
-                }
                 let settings = egui::Button::new(RichText::new("Settings").size(12.0).color(theme::TEXT_PRIMARY))
                     .fill(theme::BG_PILL)
                     .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
@@ -109,7 +100,7 @@ pub fn draw_header(
         ui.add_space(6.0);
     });
 
-    HeaderAction { refresh_clicked, settings_clicked, add_aux_clicked }
+    HeaderAction { settings_clicked, add_aux_clicked }
 }
 
 fn format_tab_name(name: &str) -> String {
