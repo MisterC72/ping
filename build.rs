@@ -24,6 +24,7 @@ fn main() {
     println!("cargo:rustc-link-lib=oleaut32");
     println!("cargo:rustc-link-lib=propsys");
     println!("cargo:rustc-link-lib=uuid");
+    println!("cargo:rustc-link-lib=version");
 
     #[cfg(windows)]
     {

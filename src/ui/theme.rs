@@ -17,6 +17,8 @@ pub const TAB_ACTIVE_BG: Color32 = Color32::from_rgb(79, 83, 168);
 pub const TRACK_BG: Color32 = Color32::from_rgb(21, 23, 30);
 pub const THUMB_BG: Color32 = Color32::from_rgb(242, 244, 248);
 pub const MUTED_RED: Color32 = Color32::from_rgb(224, 92, 108);
+pub const WARNING: Color32 = Color32::from_rgb(245, 186, 70);
+pub const SUCCESS: Color32 = Color32::from_rgb(41, 201, 142);
 
 pub fn channel_accent(kind: ChannelKind) -> Color32 {
     match kind {

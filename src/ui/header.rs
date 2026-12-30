@@ -10,6 +10,7 @@ pub enum ActiveTab {
 
 pub struct HeaderAction {
     pub refresh_clicked: bool,
+    pub settings_clicked: bool,
 }
 
 pub fn draw_header(
@@ -18,6 +19,7 @@ pub fn draw_header(
     channels: &[ChannelState],
 ) -> HeaderAction {
     let mut refresh_clicked = false;
+    let mut settings_clicked = false;
 
     ui.vertical(|ui| {
         ui.add_space(4.0);
@@ -32,6 +34,13 @@ pub fn draw_header(
                 .corner_radius(egui::CornerRadius::same(6));
                 if ui.add(btn).clicked() {
                     refresh_clicked = true;
+                }
+                let settings = egui::Button::new(RichText::new("⚙  Settings").size(12.0).color(theme::TEXT_PRIMARY))
+                    .fill(theme::BG_PILL)
+                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                    .corner_radius(egui::CornerRadius::same(6));
+                if ui.add(settings).clicked() {
+                    settings_clicked = true;
                 }
             });
         });
@@ -89,7 +98,7 @@ pub fn draw_header(
         ui.add_space(6.0);
     });
 
-    HeaderAction { refresh_clicked }
+    HeaderAction { refresh_clicked, settings_clicked }
 }
 
 fn format_tab_name(name: &str) -> String {

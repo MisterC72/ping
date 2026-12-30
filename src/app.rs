@@ -1,436 +1,325 @@
-use crate::audio::{Audio, Session};
-use crate::model::{effective_channel_gain, endpoint_ids_match, ChannelKind, MixerConfig};
-use crate::ui::channel_strip::draw_channel_strip;
+use crate::engine::{self, Controller, View};
+use crate::model::{group_sessions, peak_to_meter, AppGroup, ChannelKind, Edit, MixerConfig};
+use crate::system;
+use crate::ui::channel_strip::{draw_channel_strip, StripProps};
+use crate::ui::channel_view::{draw_channel_detail, DetailProps};
 use crate::ui::chatmix::draw_chatmix;
 use crate::ui::header::{draw_header, ActiveTab};
 use crate::ui::theme;
 use egui::{RichText, Stroke};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 pub struct AudioRouterApp {
-    audio: Audio,
-    config: MixerConfig,
+    ctl: Controller,
     active_tab: ActiveTab,
-    status: String,
-    last_refresh: Instant,
+    /// Smoothed meter levels keyed by channel id or `app:<key>`.
+    meter_display: HashMap<String, f32>,
+    last_frame: Instant,
+    show_settings: bool,
+    _hotkeys: Option<system::Hotkeys>,
     screenshot_path: Option<PathBuf>,
     rendered_frames: u8,
     screenshot_requested: bool,
-    screenshot_started: Instant,
+    started: Instant,
 }
 
 impl AudioRouterApp {
-    pub fn new(screenshot_path: Option<PathBuf>) -> Self {
-        let audio = Audio::new();
-        let mut config = MixerConfig::load();
-        config.ensure_default_devices(audio.devices());
+    pub fn new(cc: &eframe::CreationContext<'_>, screenshot_path: Option<PathBuf>, start_minimized: bool) -> Self {
+        system::capture_window(cc);
+        let config = MixerConfig::load();
+        let ctl = engine::start(config, cc.egui_ctx.clone(), !start_minimized);
 
-        let status = match audio.error() {
-            Some(err) => format!("Audio error: {err}"),
-            None => format!(
-                "Loaded {} devices and {} active sessions",
-                audio.devices().len(),
-                audio.sessions().len()
-            ),
-        };
+        let mut hotkeys = None;
+        if screenshot_path.is_none() {
+            let mut problems = Vec::new();
+            if let Err(e) = system::create_tray(ctl.clone()) {
+                problems.push(format!("tray icon unavailable ({e})"));
+            }
+            match system::register_hotkeys(ctl.clone()) {
+                Ok((manager, failed)) => {
+                    hotkeys = Some(manager);
+                    if !failed.is_empty() {
+                        problems.push(format!("hotkeys already in use: {}", failed.join(", ")));
+                    }
+                }
+                Err(e) => problems.push(format!("global hotkeys unavailable ({e})")),
+            }
+            if !problems.is_empty() {
+                ctl.set_status(format!("Note: {}", problems.join("; ")));
+            }
+        }
 
-        let mut app = Self {
-            audio,
-            config,
+        Self {
+            ctl,
             active_tab: ActiveTab::Mixer,
-            status,
-            last_refresh: Instant::now(),
+            meter_display: HashMap::new(),
+            last_frame: Instant::now(),
+            show_settings: false,
+            _hotkeys: hotkeys,
             screenshot_path,
             rendered_frames: 0,
             screenshot_requested: false,
-            screenshot_started: Instant::now(),
-        };
-        app.sync_persisted_assignments();
-        app
-    }
-
-    fn sync_persisted_assignments(&mut self) {
-        for session in self.audio.sessions() {
-            let key = session.name.to_lowercase();
-            if self.config.app_assignments.contains_key(&key) {
-                continue;
-            }
-            if let Some(route_id) = session.device_id.as_deref() {
-                if let Some(ch) = self.config.channels.iter().find(|c| {
-                    c.kind.is_routable()
-                        && c.device_id
-                            .as_deref()
-                            .is_some_and(|d| endpoint_ids_match(d, route_id))
-                }) {
-                    self.config.app_assignments.insert(key, ch.id.clone());
-                }
-            }
+            started: Instant::now(),
         }
     }
 
-    fn refresh_audio(&mut self) {
-        match self.audio.refresh() {
-            Ok(()) => {
-                self.last_refresh = Instant::now();
-                self.config.ensure_default_devices(self.audio.devices());
-                self.sync_persisted_assignments();
-                self.status = format!(
-                    "Refreshed: {} devices, {} sessions",
-                    self.audio.devices().len(),
-                    self.audio.sessions().len()
-                );
-            }
-            Err(err) => {
-                self.status = format!("Refresh failed: {err}");
+    /// Computes raw meter levels for every channel and app, then applies peak-hold decay.
+    fn update_meters(&mut self, view: &View, groups: &[AppGroup]) {
+        let mut raw: HashMap<String, f32> = HashMap::new();
+        let config = &view.config;
+        for app in groups {
+            let peak = app.pids.iter().filter_map(|p| view.peaks.sessions.get(p)).fold(0.0f32, |a, b| a.max(*b));
+            let Some((level, muted)) = config.app_gain(&app.key) else { continue };
+            let meter = if muted { 0.0 } else { peak_to_meter(peak * level) };
+            raw.insert(format!("app:{}", app.key), meter);
+            if let Some(channel) = config.assigned_channel(&app.key) {
+                let entry = raw.entry(channel.id.clone()).or_insert(0.0);
+                *entry = entry.max(meter);
             }
         }
-    }
-
-    fn unique_sessions(&self) -> Vec<Session> {
-        let mut seen = HashSet::new();
-        self.audio
-            .sessions()
+        let master = config
+            .channels
             .iter()
-            .filter(|s| seen.insert(s.process_id))
+            .filter(|c| c.kind.is_routable())
+            .filter_map(|c| raw.get(&c.id))
+            .fold(0.0f32, |a, b| a.max(*b));
+        raw.insert(config.master().id.clone(), master);
+        if let Some(mic) = config.mic() {
+            let peak = view
+                .effective_device(&mic.id)
+                .and_then(|id| view.peaks.devices.get(id))
+                .copied()
+                .unwrap_or(0.0);
+            raw.insert(mic.id.clone(), if mic.muted { 0.0 } else { peak_to_meter(peak) });
+        }
+
+        let dt = self.last_frame.elapsed().as_secs_f32().min(0.25);
+        self.last_frame = Instant::now();
+        let decay = 1.6 * dt;
+        self.meter_display.retain(|k, _| raw.contains_key(k));
+        for (key, value) in raw {
+            let shown = self.meter_display.entry(key).or_insert(0.0);
+            *shown = if value >= *shown { value } else { (*shown - decay).max(value) };
+        }
+    }
+
+    fn meter(&self, key: &str) -> f32 {
+        self.meter_display.get(key).copied().unwrap_or(0.0)
+    }
+
+    fn apps_for(view: &View, groups: &[AppGroup], channel_id: Option<&str>) -> Vec<AppGroup> {
+        groups
+            .iter()
+            .filter(|g| view.config.assigned_channel(&g.key).map(|c| c.id.as_str()) == channel_id)
             .cloned()
             .collect()
     }
 
-    fn route_process_to_channel(&mut self, process_id: u32, app_key: &str, channel_id: &str) {
-        let Some(channel) = self.config.channel(channel_id).cloned() else {
-            return;
-        };
-        let Some(device_id) = channel.device_id.as_deref() else {
-            self.status = format!("Select a device on {} before routing apps to it.", channel.name);
-            return;
-        };
-
-        let result = self
-            .audio
-            .route(process_id, device_id)
-            .and_then(|()| self.audio.read_route(process_id))
-            .and_then(|actual| match actual.as_deref() {
-                Some(actual_id) if endpoint_ids_match(device_id, actual_id) => Ok(()),
-                Some(actual_id) => Err(format!("Windows saved {actual_id} instead of {device_id}")),
-                None => Err("Windows did not report a saved route.".into()),
-            });
-
-        match result {
-            Ok(()) => {
-                self.config
-                    .app_assignments
-                    .insert(app_key.to_string(), channel_id.to_string());
-                self.config.save();
-                self.apply_channel_volumes(channel_id);
-                self.status = format!("Routed {app_key} (PID {process_id}) to {}", channel.name);
-                let _ = self.audio.refresh();
-            }
-            Err(err) => {
-                self.status = format!("Could not route {app_key}: {err}");
-            }
-        }
-    }
-
-    fn reroute_channel_apps(&mut self, channel_id: &str) {
-        let sessions = self.unique_sessions();
-        for session in sessions {
-            let key = session.name.to_lowercase();
-            if self.config.app_assignments.get(&key).map(String::as_str) == Some(channel_id) {
-                self.route_process_to_channel(session.process_id, &key, channel_id);
-            }
-        }
-        self.config.save();
-    }
-
-    fn apply_channel_volumes(&self, channel_id: &str) {
-        let Some(channel) = self.config.channel(channel_id) else {
-            return;
-        };
-        let master = self.config.master();
-        let (level, muted) = effective_channel_gain(channel, master, self.config.chatmix);
-
-        if channel.kind == ChannelKind::Mic {
-            if let Some(dev_id) = channel.device_id.as_deref() {
-                let _ = self.audio.set_device_volume(dev_id, level, muted);
-            }
-            return;
-        }
-
-        if channel.kind == ChannelKind::Master {
-            for ch in &self.config.channels {
-                if ch.kind != ChannelKind::Master && ch.kind != ChannelKind::Mic {
-                    self.apply_channel_volumes(&ch.id);
-                }
-            }
-            return;
-        }
-
-        for session in self.audio.sessions() {
-            let key = session.name.to_lowercase();
-            if self.config.app_assignments.get(&key).map(String::as_str) == Some(channel_id) {
-                let _ = self.audio.set_process_volume(session.process_id, level, muted);
-            }
-        }
-    }
-
-    fn apply_chatmix_volumes(&self) {
-        self.apply_channel_volumes("game");
-        self.apply_channel_volumes("chat");
-    }
-
-    fn draw_mixer_view(&mut self, ui: &mut egui::Ui) {
-        let sessions = self.unique_sessions();
-        let devices = self.audio.devices().to_vec();
-        let channels_snapshot = self.config.channels.clone();
-
+    fn draw_mixer(&self, ui: &mut egui::Ui, view: &View, groups: &[AppGroup], edits: &mut Vec<Edit>) {
+        let config = &view.config;
+        let devices = &view.snapshot.devices;
         let available_w = ui.available_width();
         let aux_col_w = 175.0_f32;
         let spacing = 2.0_f32;
-        let num_channels = self.config.channels.len().max(1) as f32;
-        let strip_w = ((available_w - aux_col_w - spacing * num_channels) / num_channels)
-            .clamp(175.0, 225.0);
+        let count = config.channels.len().max(1) as f32;
+        let strip_w = ((available_w - aux_col_w - spacing * count) / count).clamp(175.0, 225.0);
 
-        let mut actions_assign: Vec<(String, String, u32)> = Vec::new();
-        let mut actions_unassign: Vec<(String, u32)> = Vec::new();
-        let mut actions_reroute: Vec<String> = Vec::new();
-        let mut actions_vol: Vec<String> = Vec::new();
-        let mut actions_remove_aux: Vec<String> = Vec::new();
-        let mut add_aux_clicked = false;
-        let mut chatmix_changed = false;
+        let strip = |ui: &mut egui::Ui, channel_id: &str, edits: &mut Vec<Edit>| {
+            let Some(channel) = config.channel(channel_id) else { return };
+            let apps = if channel.kind == ChannelKind::Master {
+                Self::apps_for(view, groups, None)
+            } else {
+                Self::apps_for(view, groups, Some(channel_id))
+            };
+            draw_channel_strip(
+                ui,
+                StripProps {
+                    channel,
+                    config,
+                    devices,
+                    apps: &apps,
+                    effective_device: view.effective_device(channel_id),
+                    meter: self.meter(channel_id),
+                    width: strip_w,
+                },
+                edits,
+            );
+        };
 
-        egui::ScrollArea::horizontal()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = spacing;
+        egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = spacing;
+                strip(ui, &config.master().id, edits);
 
-                    // Column 0: MASTER
-                    if let Some(master_idx) = self
-                        .config
-                        .channels
-                        .iter()
-                        .position(|c| c.kind == ChannelKind::Master)
-                    {
-                        let unassigned: Vec<&Session> = sessions
-                            .iter()
-                            .filter(|s| {
-                                let key = s.name.to_lowercase();
-                                !self.config.app_assignments.contains_key(&key)
-                            })
-                            .collect();
-                        let out = draw_channel_strip(
-                            ui,
-                            &mut self.config.channels[master_idx],
-                            &devices,
-                            &unassigned,
-                            &channels_snapshot,
-                            strip_w,
-                        );
-                        if out.volume_changed || out.mute_toggled {
-                            actions_vol.push(self.config.channels[master_idx].id.clone());
-                        }
-                        if let Some((target_and_key, pid)) = out.assign_app {
-                            if let Some((target, key)) = target_and_key.split_once(':') {
-                                actions_assign.push((target.to_string(), key.to_string(), pid));
-                            }
-                        }
-                    }
-
-                    // Columns 1 & 2: GAME + CHAT with CHATMIX bar spanning underneath
-                    let game_idx = self.config.channels.iter().position(|c| c.kind == ChannelKind::Game);
-                    let chat_idx = self.config.channels.iter().position(|c| c.kind == ChannelKind::Chat);
-                    if let (Some(g_idx), Some(c_idx)) = (game_idx, chat_idx) {
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = spacing;
-                                for idx in [g_idx, c_idx] {
-                                    let ch_id = self.config.channels[idx].id.clone();
-                                    let ch_sessions: Vec<&Session> = sessions
-                                        .iter()
-                                        .filter(|s| {
-                                            self.config
-                                                .app_assignments
-                                                .get(&s.name.to_lowercase())
-                                                .map(String::as_str)
-                                                == Some(ch_id.as_str())
-                                        })
-                                        .collect();
-                                    let out = draw_channel_strip(
-                                        ui,
-                                        &mut self.config.channels[idx],
-                                        &devices,
-                                        &ch_sessions,
-                                        &channels_snapshot,
-                                        strip_w,
-                                    );
-                                    if out.volume_changed || out.mute_toggled {
-                                        actions_vol.push(ch_id.clone());
-                                    }
-                                    if out.device_changed.is_some() {
-                                        actions_reroute.push(ch_id.clone());
-                                    }
-                                    if let Some((target_and_key, pid)) = out.assign_app {
-                                        if let Some((target, key)) = target_and_key.split_once(':') {
-                                            actions_assign.push((target.to_string(), key.to_string(), pid));
-                                        }
-                                    }
-                                    if let Some((key, pid)) = out.unassign_app {
-                                        actions_unassign.push((key, pid));
-                                    }
-                                }
-                            });
-
-                            if draw_chatmix(ui, &mut self.config.chatmix, strip_w * 2.0 + spacing) {
-                                chatmix_changed = true;
-                            }
+                let game = config.channels.iter().find(|c| c.kind == ChannelKind::Game);
+                let chat = config.channels.iter().find(|c| c.kind == ChannelKind::Chat);
+                if let (Some(game), Some(chat)) = (game, chat) {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = spacing;
+                            strip(ui, &game.id, edits);
+                            strip(ui, &chat.id, edits);
                         });
-                    }
+                        let mut chatmix = config.chatmix;
+                        if draw_chatmix(ui, &mut chatmix, strip_w * 2.0 + spacing) {
+                            edits.push(Edit::ChatMix(chatmix));
+                        }
+                    });
+                }
 
-                    // Remaining channels: MEDIA, MIC, AUX...
-                    for idx in 0..self.config.channels.len() {
-                        let kind = self.config.channels[idx].kind;
-                        if matches!(kind, ChannelKind::Master | ChannelKind::Game | ChannelKind::Chat) {
-                            continue;
-                        }
-                        let ch_id = self.config.channels[idx].id.clone();
-                        let ch_sessions: Vec<&Session> = sessions
-                            .iter()
-                            .filter(|s| {
-                                self.config
-                                    .app_assignments
-                                    .get(&s.name.to_lowercase())
-                                    .map(String::as_str)
-                                    == Some(ch_id.as_str())
-                            })
-                            .collect();
-                        let out = draw_channel_strip(
-                            ui,
-                            &mut self.config.channels[idx],
-                            &devices,
-                            &ch_sessions,
-                            &channels_snapshot,
-                            strip_w,
-                        );
-                        if out.volume_changed || out.mute_toggled {
-                            actions_vol.push(ch_id.clone());
-                        }
-                        if out.device_changed.is_some() {
-                            actions_reroute.push(ch_id.clone());
-                        }
-                        if let Some((target_and_key, pid)) = out.assign_app {
-                            if let Some((target, key)) = target_and_key.split_once(':') {
-                                actions_assign.push((target.to_string(), key.to_string(), pid));
-                            }
-                        }
-                        if let Some((key, pid)) = out.unassign_app {
-                            actions_unassign.push((key, pid));
-                        }
-                        if out.remove_aux {
-                            actions_remove_aux.push(ch_id);
-                        }
-                    }
+                for channel in config
+                    .channels
+                    .iter()
+                    .filter(|c| !matches!(c.kind, ChannelKind::Master | ChannelKind::Game | ChannelKind::Chat))
+                {
+                    strip(ui, &channel.id, edits);
+                }
 
-                    // Far right: + Add aux channel panel
-                    egui::Frame::NONE
-                        .fill(theme::BG_AUX_PANEL)
-                        .stroke(Stroke::new(1.0, theme::BG_WINDOW))
-                        .show(ui, |ui| {
-                            ui.set_min_size(egui::vec2(aux_col_w, 505.0));
-                            ui.centered_and_justified(|ui| {
-                                let btn = egui::Button::new(
-                                    RichText::new("+  Add aux channel")
-                                        .size(12.5)
-                                        .color(theme::TEXT_PRIMARY),
-                                )
+                egui::Frame::NONE
+                    .fill(theme::BG_AUX_PANEL)
+                    .stroke(Stroke::new(1.0, theme::BG_WINDOW))
+                    .show(ui, |ui| {
+                        ui.set_min_size(egui::vec2(aux_col_w, 505.0));
+                        ui.centered_and_justified(|ui| {
+                            let button = egui::Button::new(RichText::new("+  Add aux channel").size(12.5).color(theme::TEXT_PRIMARY))
                                 .fill(theme::BG_STRIP)
                                 .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
                                 .corner_radius(egui::CornerRadius::same(6))
                                 .min_size(egui::vec2(142.0, 32.0));
-                                if ui.add(btn).clicked() {
-                                    add_aux_clicked = true;
-                                }
-                            });
+                            if ui.add(button).clicked() {
+                                edits.push(Edit::AddAux);
+                            }
                         });
-                });
+                    });
             });
-
-        // Process deferred state & Windows audio updates
-        for (target_id, app_key, pid) in actions_assign {
-            self.route_process_to_channel(pid, &app_key, &target_id);
-        }
-        for (app_key, pid) in actions_unassign {
-            self.config.app_assignments.remove(&app_key);
-            self.config.save();
-            let _ = self.audio.set_process_volume(pid, 1.0, false);
-            self.status = format!("Unassigned {app_key} (PID {pid})");
-        }
-        for ch_id in actions_reroute {
-            self.reroute_channel_apps(&ch_id);
-        }
-        for ch_id in actions_vol {
-            self.apply_channel_volumes(&ch_id);
-            self.config.save();
-        }
-        if chatmix_changed {
-            self.apply_chatmix_volumes();
-            self.config.save();
-        }
-        if add_aux_clicked {
-            let default_out = self.audio.output_devices().next().map(|d| d.id.clone());
-            self.config.add_aux_channel(default_out);
-            self.config.save();
-        }
-        for aux_id in actions_remove_aux {
-            self.config.channels.retain(|c| c.id != aux_id);
-            self.config.app_assignments.retain(|_, ch| ch != &aux_id);
-            self.config.save();
-        }
+        });
     }
 
-    fn draw_single_channel_view(&mut self, ui: &mut egui::Ui, channel_id: &str) {
-        let sessions = self.unique_sessions();
-        let devices = self.audio.devices().to_vec();
-        let channels_snapshot = self.config.channels.clone();
-
-        let Some(idx) = self.config.channels.iter().position(|c| c.id == channel_id) else {
+    fn draw_channel_tab(&mut self, ui: &mut egui::Ui, view: &View, groups: &[AppGroup], channel_id: &str, edits: &mut Vec<Edit>) {
+        let config = &view.config;
+        let Some(channel) = config.channel(channel_id) else {
             self.active_tab = ActiveTab::Mixer;
             return;
         };
+        let apps = Self::apps_for(view, groups, Some(channel_id));
+        let apps_with_meters: Vec<(AppGroup, f32)> =
+            apps.iter().map(|a| (a.clone(), self.meter(&format!("app:{}", a.key)))).collect();
 
-        let ch_sessions: Vec<&Session> = sessions
-            .iter()
-            .filter(|s| {
-                self.config
-                    .app_assignments
-                    .get(&s.name.to_lowercase())
-                    .map(String::as_str)
-                    == Some(channel_id)
+        ui.add_space(4.0);
+        ui.horizontal_top(|ui| {
+            draw_channel_strip(
+                ui,
+                StripProps {
+                    channel,
+                    config,
+                    devices: &view.snapshot.devices,
+                    apps: &apps,
+                    effective_device: view.effective_device(channel_id),
+                    meter: self.meter(channel_id),
+                    width: 250.0,
+                },
+                edits,
+            );
+            ui.add_space(12.0);
+            ui.vertical(|ui| {
+                draw_channel_detail(
+                    ui,
+                    DetailProps {
+                        channel,
+                        config,
+                        devices: &view.snapshot.devices,
+                        apps: &apps_with_meters,
+                        all_apps: groups,
+                        effective_device: view.effective_device(channel_id),
+                    },
+                    edits,
+                );
+            });
+        });
+    }
+
+    fn draw_settings(&mut self, ctx: &egui::Context, view: &View, edits: &mut Vec<Edit>) {
+        let mut open = self.show_settings;
+        egui::Window::new("Settings")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::RIGHT_TOP, [-18.0, 70.0])
+            .show(ctx, |ui| {
+                let settings = &view.config.settings;
+                let tray = system::has_tray();
+                let mut close_to_tray = settings.close_to_tray;
+                if ui
+                    .add_enabled(tray, egui::Checkbox::new(&mut close_to_tray, "Keep running in the system tray when closed"))
+                    .changed()
+                {
+                    edits.push(Edit::SetCloseToTray(close_to_tray));
+                }
+                let mut autostart = settings.start_with_windows;
+                if ui.checkbox(&mut autostart, "Start with Windows (minimized to tray)").changed() {
+                    edits.push(Edit::SetStartWithWindows(autostart));
+                }
+                ui.add_space(10.0);
+                ui.label(RichText::new("GLOBAL HOTKEYS").size(10.5).strong().color(theme::TEXT_MUTED));
+                egui::Grid::new("hotkey_grid").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+                    for (keys, action) in system::HOTKEYS {
+                        ui.label(RichText::new(*keys).monospace().size(11.0));
+                        ui.label(RichText::new(*action).size(11.0).color(theme::TEXT_MUTED));
+                        ui.end_row();
+                    }
+                });
+                ui.add_space(10.0);
+                if let Some(path) = MixerConfig::config_path() {
+                    ui.label(RichText::new(format!("Config: {}", path.display())).size(10.0).color(theme::TEXT_MUTED));
+                }
+            });
+        self.show_settings = open;
+    }
+
+    fn handle_close_request(&mut self, ctx: &egui::Context, view: &View) {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        let to_tray = view.config.settings.close_to_tray && system::has_tray() && self.screenshot_path.is_none();
+        if to_tray {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            system::hide_window();
+            self.ctl.set_ui_visible(false);
+        }
+    }
+
+    fn handle_screenshot(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.screenshot_path.clone() else { return };
+        self.rendered_frames = self.rendered_frames.saturating_add(1);
+        let captured = ctx.input(|input| {
+            input.raw.events.iter().find_map(|event| match event {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
             })
-            .collect();
-
-        ui.add_space(8.0);
-        let out = draw_channel_strip(
-            ui,
-            &mut self.config.channels[idx],
-            &devices,
-            &ch_sessions,
-            &channels_snapshot,
-            320.0,
-        );
-        if out.volume_changed || out.mute_toggled {
-            self.apply_channel_volumes(channel_id);
-            self.config.save();
-        }
-        if out.device_changed.is_some() {
-            self.reroute_channel_apps(channel_id);
-        }
-        if let Some((key, pid)) = out.unassign_app {
-            self.config.app_assignments.remove(&key);
-            self.config.save();
-            let _ = self.audio.set_process_volume(pid, 1.0, false);
+        });
+        if let Some(image) = captured {
+            let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+                let file = std::fs::File::create(&path)?;
+                let mut encoder = png::Encoder::new(file, image.size[0] as u32, image.size[1] as u32);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                let mut writer = encoder.write_header()?;
+                let pixels: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
+                writer.write_image_data(&pixels)?;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                eprintln!("Could not save screenshot: {error}");
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if self.rendered_frames >= 12 && self.started.elapsed() >= Duration::from_millis(1500) && !self.screenshot_requested {
+            self.screenshot_requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
 }
@@ -444,12 +333,25 @@ impl eframe::App for AudioRouterApp {
         visuals.selection.bg_fill = theme::TAB_ACTIVE_BG;
         ctx.set_visuals(visuals);
 
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let visible = !minimized && (!system::has_window() || system::window_visible());
+        self.ctl.set_ui_visible(visible);
+
+        let view = self.ctl.view();
+        let groups = group_sessions(&view.snapshot.sessions);
+        self.update_meters(&view, &groups);
+        let mut edits = Vec::new();
+
         egui::TopBottomPanel::top("sonar_header")
             .frame(egui::Frame::NONE.fill(theme::BG_WINDOW).inner_margin(egui::Margin::symmetric(18, 10)))
             .show(ctx, |ui| {
-                let header_out = draw_header(ui, &mut self.active_tab, &self.config.channels);
-                if header_out.refresh_clicked {
-                    self.refresh_audio();
+                let action = draw_header(ui, &mut self.active_tab, &view.config.channels);
+                if action.refresh_clicked {
+                    self.ctl.refresh();
+                    self.ctl.set_status("Refreshing…");
+                }
+                if action.settings_clicked {
+                    self.show_settings = !self.show_settings;
                 }
             });
 
@@ -457,65 +359,51 @@ impl eframe::App for AudioRouterApp {
             .frame(egui::Frame::NONE.fill(theme::BG_STRIP_HEADER).inner_margin(egui::Margin::symmetric(18, 6)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let dot_color = if self.audio.error().is_some() {
-                        theme::MUTED_RED
-                    } else {
-                        theme::channel_accent(crate::model::ChannelKind::Game)
+                    let (dot, text) = match &view.error {
+                        Some(error) => (theme::MUTED_RED, format!("Audio error: {error}")),
+                        None => (theme::SUCCESS, view.status.clone()),
                     };
-                    ui.label(RichText::new("•").size(14.0).color(dot_color));
-                    ui.label(RichText::new(&self.status).size(11.0).color(theme::TEXT_MUTED));
+                    ui.label(RichText::new("•").size(14.0).color(dot));
+                    ui.label(RichText::new(text).size(11.0).color(theme::TEXT_MUTED));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("Updated {}s ago", self.last_refresh.elapsed().as_secs()))
-                                .size(10.5)
-                                .color(theme::TEXT_MUTED),
-                        );
+                        let mic_muted = view.config.mic().is_some_and(|m| m.muted);
+                        if mic_muted {
+                            ui.label(RichText::new("🎤 MIC MUTED").size(10.5).strong().color(theme::MUTED_RED));
+                        }
+                        let updated = view
+                            .last_refresh
+                            .map(|t| format!("Auto-routing active · updated {}s ago", t.elapsed().as_secs()))
+                            .unwrap_or_else(|| "Waiting for audio engine…".into());
+                        ui.label(RichText::new(updated).size(10.5).color(theme::TEXT_MUTED));
                     });
                 });
             });
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::BG_WINDOW).inner_margin(egui::Margin::symmetric(18, 8)))
-            .show(ctx, |ui| {
-                match self.active_tab.clone() {
-                    ActiveTab::Mixer => self.draw_mixer_view(ui),
-                    ActiveTab::Channel(id) => self.draw_single_channel_view(ui, &id),
-                }
+            .show(ctx, |ui| match self.active_tab.clone() {
+                ActiveTab::Mixer => self.draw_mixer(ui, &view, &groups, &mut edits),
+                ActiveTab::Channel(id) => self.draw_channel_tab(ui, &view, &groups, &id, &mut edits),
             });
 
-        self.rendered_frames = self.rendered_frames.saturating_add(1);
-        let captured = ctx.input(|input| {
-            input.raw.events.iter().find_map(|event| match event {
-                egui::Event::Screenshot { image, .. } => Some(image.clone()),
-                _ => None,
-            })
-        });
-        if let (Some(path), Some(image)) = (self.screenshot_path.as_ref(), captured) {
-            let save_result = (|| -> Result<(), Box<dyn std::error::Error>> {
-                let file = std::fs::File::create(path)?;
-                let mut encoder = png::Encoder::new(file, image.size[0] as u32, image.size[1] as u32);
-                encoder.set_color(png::ColorType::Rgba);
-                encoder.set_depth(png::BitDepth::Eight);
-                let mut writer = encoder.write_header()?;
-                let pixels: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
-                writer.write_image_data(&pixels)?;
-                Ok(())
-            })();
-            if let Err(error) = save_result {
-                eprintln!("Could not save screenshot: {error}");
-            }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
+        if self.show_settings {
+            self.draw_settings(ctx, &view, &mut edits);
         }
-        if self.screenshot_path.is_some()
-            && self.rendered_frames >= 12
-            && self.screenshot_started.elapsed() >= Duration::from_secs(1)
-            && !self.screenshot_requested
-        {
-            self.screenshot_requested = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
-        } else if self.screenshot_path.is_some() && !self.screenshot_requested {
-            ctx.request_repaint_after(Duration::from_millis(100));
+
+        for edit in edits {
+            self.ctl.edit(edit);
         }
+
+        system::sync_tray(
+            view.config.mic().is_some_and(|m| m.muted),
+            view.config.master().muted,
+        );
+        self.handle_close_request(ctx, &view);
+        self.handle_screenshot(ctx);
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.ctl.shutdown();
     }
 }
