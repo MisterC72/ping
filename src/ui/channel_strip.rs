@@ -60,27 +60,35 @@ pub fn draw_channel_strip(ui: &mut egui::Ui, props: StripProps<'_>, edits: &mut 
                         });
                     });
 
-                // 2. Device row (no redundant Presets row until EQ/DSP exists)
-                egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                // 2. Device row (fixed height taller than ComboBox so every column aligns to the pixel)
+                egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                    let row_h = 26.0;
                     ui.set_width(width - 20.0);
-                    if is_master {
-                        let default_name = devices
-                            .iter()
-                            .find(|d| !d.is_capture && d.is_default)
-                            .map(|d| d.name.as_str())
-                            .unwrap_or("Windows default");
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!("Default: {}", truncate(default_name, 22)))
-                                    .size(10.5)
-                                    .color(theme::TEXT_MUTED),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(format!("Unrouted apps play on: {default_name}"));
-                    } else {
-                        device_row(ui, channel, config, devices, effective_device, width - 20.0, edits);
-                    }
+                    ui.set_min_height(row_h);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(width - 20.0, row_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            if is_master {
+                                let default_name = devices
+                                    .iter()
+                                    .find(|d| !d.is_capture && d.is_default)
+                                    .map(|d| d.name.as_str())
+                                    .unwrap_or("Windows default");
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("Default: {}", truncate(default_name, 22)))
+                                            .size(10.5)
+                                            .color(theme::TEXT_MUTED),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(format!("Unrouted apps play on: {default_name}"));
+                            } else {
+                                device_row(ui, channel, config, devices, effective_device, width - 20.0, edits);
+                            }
+                        },
+                    );
                 });
                 h_divider(ui, width);
 
