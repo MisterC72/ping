@@ -6,7 +6,7 @@
 //! [`Controller::edit`], and the engine reconciles Windows state to match.
 
 use crate::audio::{self, MeterCache, Peaks, Snapshot};
-use crate::model::{endpoint_ids_match, group_sessions, resolve_device, ChannelKind, Edit, MixerConfig};
+use crate::model::{endpoint_ids_match, group_sessions, resolve_device, AppGroup, ChannelKind, Edit, MixerConfig};
 use crate::system;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,30 +14,33 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
-const METER_INTERVAL: Duration = Duration::from_millis(33);
+const REFRESH_INTERVAL: Duration = Duration::from_secs(4);
+const METER_INTERVAL: Duration = Duration::from_millis(50);
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(750);
+const PEAK_CHANGE_EPSILON: f32 = 0.002;
 
 /// State shared between the engine thread and the UI.
 pub struct Shared {
-    pub config: MixerConfig,
-    pub snapshot: Snapshot,
+    pub config: Arc<MixerConfig>,
+    pub snapshot: Arc<Snapshot>,
+    pub groups: Arc<Vec<AppGroup>>,
     /// Channel id -> device actually in use (after fallback resolution).
-    pub effective_devices: HashMap<String, Option<String>>,
-    pub peaks: Peaks,
+    pub effective_devices: Arc<HashMap<String, Option<String>>>,
+    pub peaks: Arc<Peaks>,
     pub status: String,
     pub error: Option<String>,
     pub last_refresh: Option<Instant>,
     config_dirty: bool,
 }
 
-/// Owned copy of [`Shared`] for drawing a frame.
+/// Owned snapshot of [`Shared`] for drawing a frame (cheap Arc clones).
 #[derive(Clone)]
 pub struct View {
-    pub config: MixerConfig,
-    pub snapshot: Snapshot,
-    pub effective_devices: HashMap<String, Option<String>>,
-    pub peaks: Peaks,
+    pub config: Arc<MixerConfig>,
+    pub snapshot: Arc<Snapshot>,
+    pub groups: Arc<Vec<AppGroup>>,
+    pub effective_devices: Arc<HashMap<String, Option<String>>>,
+    pub peaks: Arc<Peaks>,
     pub status: String,
     pub error: Option<String>,
     pub last_refresh: Option<Instant>,
@@ -74,6 +77,7 @@ impl Controller {
         View {
             config: s.config.clone(),
             snapshot: s.snapshot.clone(),
+            groups: s.groups.clone(),
             effective_devices: s.effective_devices.clone(),
             peaks: s.peaks.clone(),
             status: s.status.clone(),
@@ -87,8 +91,8 @@ impl Controller {
     pub fn edit(&self, edit: Edit) {
         {
             let mut s = self.lock();
-            let devices = s.snapshot.devices.clone();
-            s.config.apply(&edit, &devices);
+            let snapshot = s.snapshot.clone();
+            Arc::make_mut(&mut s.config).apply(&edit, &snapshot.devices);
             s.config_dirty = true;
         }
         let _ = self.tx.send(Command::Edit(edit));
@@ -121,10 +125,11 @@ impl Controller {
 
 pub fn start(config: MixerConfig, ctx: egui::Context, ui_visible: bool) -> Controller {
     let shared = Arc::new(Mutex::new(Shared {
-        config,
-        snapshot: Snapshot::default(),
-        effective_devices: HashMap::new(),
-        peaks: Peaks::default(),
+        config: Arc::new(config),
+        snapshot: Arc::new(Snapshot::default()),
+        groups: Arc::new(Vec::new()),
+        effective_devices: Arc::new(HashMap::new()),
+        peaks: Arc::new(Peaks::default()),
         status: "Starting audio engine…".into(),
         error: None,
         last_refresh: None,
@@ -145,6 +150,7 @@ pub fn start(config: MixerConfig, ctx: egui::Context, ui_visible: bool) -> Contr
         effective: HashMap::new(),
         monitored_mic: None,
         last_save: Instant::now(),
+        last_peaks: Peaks::default(),
         meters_active: false,
     };
     std::thread::Builder::new()
@@ -168,6 +174,7 @@ struct Engine {
     effective: HashMap<String, Option<String>>,
     monitored_mic: Option<String>,
     last_save: Instant,
+    last_peaks: Peaks,
     meters_active: bool,
 }
 
@@ -231,44 +238,57 @@ impl Engine {
     }
 
     fn refresh(&mut self) {
-        match audio::enumerate() {
+        let mut should_repaint = false;
+        match self.cache.refresh_and_rebuild() {
             Ok(snapshot) => {
-                let pids: Vec<u32> = snapshot.sessions.iter().map(|s| s.process_id).collect();
                 // The enumeration's persisted routes are the source of truth, so
                 // external changes (e.g. Windows Settings) get corrected.
                 self.routes = snapshot.sessions.iter().map(|s| (s.process_id, s.device_id.clone())).collect();
-                self.applied_volumes.retain(|pid, _| pids.contains(pid));
                 // Rebuild every refresh so sessions that moved devices or restarted
                 // under the same PID (common in Chrome/Edge) always have live meter
                 // and volume handles.
-                if let Err(e) = self.cache.rebuild() {
-                    self.lock().status = e;
-                }
                 self.applied_volumes.clear();
                 let mut s = self.lock();
-                if s.config.ensure_default_devices(&snapshot.devices) {
+                let snapshot_changed = *s.snapshot != snapshot;
+                let config_changed = Arc::make_mut(&mut s.config).ensure_default_devices(&snapshot.devices);
+                if config_changed {
                     s.config_dirty = true;
                 }
-                if s.last_refresh.is_none() {
-                    s.status = format!(
-                        "Ready — {} devices, {} audio apps",
-                        snapshot.devices.len(),
-                        group_sessions(&snapshot.sessions).len()
-                    );
+                let first_refresh = s.last_refresh.is_none();
+                let had_error = s.error.is_some();
+                if snapshot_changed || first_refresh {
+                    let groups = group_sessions(&snapshot.sessions);
+                    if first_refresh {
+                        s.status = format!(
+                            "Ready — {} devices, {} audio apps",
+                            snapshot.devices.len(),
+                            groups.len()
+                        );
+                    }
+                    s.groups = Arc::new(groups);
+                    s.snapshot = Arc::new(snapshot);
                 }
-                s.snapshot = snapshot;
                 s.error = None;
                 s.last_refresh = Some(Instant::now());
+                should_repaint = snapshot_changed || config_changed || first_refresh || had_error;
             }
-            Err(e) => self.lock().error = Some(e),
+            Err(e) => {
+                let mut s = self.lock();
+                if s.error.as_deref() != Some(e.as_str()) {
+                    s.error = Some(e);
+                    should_repaint = true;
+                }
+            }
         }
-        self.ctx.request_repaint();
+        if should_repaint {
+            self.ctx.request_repaint();
+        }
     }
 
     fn reconcile(&mut self) {
-        let (config, snapshot) = {
+        let (config, snapshot, groups) = {
             let s = self.lock();
-            (s.config.clone(), s.snapshot.clone())
+            (s.config.clone(), s.snapshot.clone(), s.groups.clone())
         };
 
         // 1. Resolve each channel's active device (primary -> fallbacks -> default).
@@ -277,7 +297,6 @@ impl Engine {
             effective.insert(channel.id.clone(), resolve_device(channel, &snapshot.devices));
         }
 
-        let groups = group_sessions(&snapshot.sessions);
         let current: HashMap<String, String> = groups
             .iter()
             .filter_map(|g| config.assigned_channel(&g.key).map(|c| (g.key.clone(), c.id.clone())))
@@ -314,7 +333,7 @@ impl Engine {
         self.last_assignments = current.clone();
 
         // 3. Route every process of every assigned app, then apply volumes.
-        for group in &groups {
+        for group in groups.iter() {
             let Some(channel_id) = current.get(&group.key) else { continue };
             let target = effective.get(channel_id).cloned().flatten();
             for pid in &group.pids {
@@ -372,7 +391,7 @@ impl Engine {
             // gets live meter and volume handles immediately.
             let _ = self.cache.rebuild();
             self.applied_volumes.clear();
-            for group in &groups {
+            for group in groups.iter() {
                 if let Some((level, muted)) = config.app_gain(&group.key) {
                     for pid in &group.pids {
                         self.set_volume(*pid, level, muted);
@@ -382,22 +401,33 @@ impl Engine {
             }
         }
 
+        let effective_changed = self.effective != effective;
         self.effective = effective.clone();
+        let mut should_repaint = effective_changed || adopted_mic.is_some();
         let mut s = self.lock();
-        s.effective_devices = effective;
+        if effective_changed {
+            s.effective_devices = Arc::new(effective);
+        }
         if let Some((mic_id, level, muted)) = adopted_mic {
-            if let Some(channel) = s.config.channel_mut(&mic_id) {
+            if let Some(channel) = Arc::make_mut(&mut s.config).channel_mut(&mic_id) {
                 channel.volume = level;
                 channel.muted = muted;
             }
         }
         if !errors.is_empty() {
-            s.status = format!("Routing problem — {}", errors.join("; "));
+            let new_status = format!("Routing problem — {}", errors.join("; "));
+            if s.status != new_status {
+                s.status = new_status;
+                should_repaint = true;
+            }
         } else if !routed.is_empty() {
             s.status = format!("Routed {}", routed.join(", "));
+            should_repaint = true;
         }
         drop(s);
-        self.ctx.request_repaint();
+        if should_repaint {
+            self.ctx.request_repaint();
+        }
     }
 
     fn set_volume(&self, pid: u32, level: f32, muted: bool) {
@@ -427,8 +457,17 @@ impl Engine {
     fn poll_meters(&mut self) {
         let peaks = self.cache.read();
         let active = peaks.sessions.values().chain(peaks.devices.values()).any(|p| *p > 0.0005);
-        self.lock().peaks = peaks;
-        if active || self.meters_active {
+        let changed = peaks.sessions.len() != self.last_peaks.sessions.len()
+            || peaks.devices.len() != self.last_peaks.devices.len()
+            || peaks.sessions.iter().any(|(pid, val)| {
+                self.last_peaks.sessions.get(pid).is_none_or(|prev| (*val - *prev).abs() > PEAK_CHANGE_EPSILON)
+            })
+            || peaks.devices.iter().any(|(id, val)| {
+                self.last_peaks.devices.get(id).is_none_or(|prev| (*val - *prev).abs() > PEAK_CHANGE_EPSILON)
+            });
+        if changed || (self.meters_active && !active) {
+            self.last_peaks = peaks.clone();
+            self.lock().peaks = Arc::new(peaks);
             self.ctx.request_repaint();
         }
         self.meters_active = active;

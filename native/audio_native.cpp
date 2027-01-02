@@ -146,31 +146,46 @@ static ProcessIdentity process_identity(DWORD id) {
 }
 
 // ---------------------------------------------------------------------------
-// Routing policy helpers.
+// Routing policy & enumerator helpers (cached for low overhead).
 // ---------------------------------------------------------------------------
+typedef HRESULT (WINAPI *RoGetActivationFactoryFn)(HSTRING, REFIID, void**);
+
+static RoGetActivationFactoryFn get_ro_activate() {
+    static RoGetActivationFactoryFn cached = []() -> RoGetActivationFactoryFn {
+        HMODULE combase = GetModuleHandleW(L"combase.dll");
+        if (!combase) combase = LoadLibraryW(L"combase.dll");
+        if (!combase) return nullptr;
+        return (RoGetActivationFactoryFn)GetProcAddress(combase, "RoGetActivationFactory");
+    }();
+    return cached;
+}
+
 static HRESULT get_policy(IAudioPolicyConfig21H2** policy) {
     *policy = nullptr;
+    RoGetActivationFactoryFn activate = get_ro_activate();
+    if (!activate) return E_FAIL;
     HSTRING name = nullptr;
     const wchar_t* class_name = L"Windows.Media.Internal.AudioPolicyConfig";
     HRESULT hr = WindowsCreateString(class_name, (UINT32)wcslen(class_name), &name);
     if (FAILED(hr)) return hr;
     GUID iid = {0xab3d4648, 0xe242, 0x459f, {0xb0, 0x2f, 0x54, 0x1c, 0x70, 0x30, 0x63, 0x24}};
-    HMODULE combase = LoadLibraryW(L"combase.dll");
-    if (!combase) {
-        WindowsDeleteString(name);
-        return HRESULT_FROM_WIN32(GetLastError());
-    }
-    typedef HRESULT (WINAPI *RoGetActivationFactoryFn)(HSTRING, REFIID, void**);
-    RoGetActivationFactoryFn activate = (RoGetActivationFactoryFn)GetProcAddress(combase, "RoGetActivationFactory");
-    if (!activate) {
-        FreeLibrary(combase);
-        WindowsDeleteString(name);
-        return E_FAIL;
-    }
     hr = activate(name, iid, (void**)policy);
-    FreeLibrary(combase);
     WindowsDeleteString(name);
     return hr;
+}
+
+static std::mutex g_enumerator_mutex;
+static IMMDeviceEnumerator* g_enumerator = nullptr;
+
+static HRESULT get_enumerator(IMMDeviceEnumerator** enumerator_out) {
+    std::lock_guard<std::mutex> lock(g_enumerator_mutex);
+    if (!g_enumerator) {
+        HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&g_enumerator));
+        if (FAILED(hr)) return hr;
+    }
+    g_enumerator->AddRef();
+    *enumerator_out = g_enumerator;
+    return S_OK;
 }
 
 static HRESULT get_route(IAudioPolicyConfig21H2* policy, DWORD process, std::wstring* id) {
@@ -210,109 +225,13 @@ static std::wstring default_endpoint_id(IMMDeviceEnumerator* enumerator, EDataFl
 static HRESULT open_device(const wchar_t* device_id, IMMDevice** device) {
     *device = nullptr;
     IMMDeviceEnumerator* enumerator = nullptr;
-    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
+    HRESULT hr = get_enumerator(&enumerator);
     if (FAILED(hr)) return hr;
     hr = enumerator->GetDevice(device_id, device);
     enumerator->Release();
     return hr;
 }
 
-static void enumerate_endpoints(
-    IMMDeviceEnumerator* enumerator,
-    EDataFlow flow,
-    IAudioPolicyConfig21H2* policy,
-    std::vector<DeviceInfo>& device_list,
-    std::vector<SessionInfo>& session_list
-) {
-    const unsigned char is_capture = flow == eCapture ? 1 : 0;
-    const std::wstring default_id = default_endpoint_id(enumerator, flow);
-    IMMDeviceCollection* collection = nullptr;
-    if (FAILED(enumerator->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &collection))) return;
-    UINT count = 0;
-    collection->GetCount(&count);
-    for (UINT i = 0; i < count; ++i) {
-        IMMDevice* device = nullptr;
-        if (FAILED(collection->Item(i, &device))) continue;
-        LPWSTR raw_id = nullptr;
-        if (FAILED(device->GetId(&raw_id))) {
-            device->Release();
-            continue;
-        }
-        std::wstring id(raw_id);
-        CoTaskMemFree(raw_id);
-
-        IPropertyStore* properties = nullptr;
-        std::wstring name = id;
-        if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, &properties))) {
-            PROPVARIANT value;
-            PropVariantInit(&value);
-            if (SUCCEEDED(properties->GetValue(PKEY_Device_FriendlyName, &value))) {
-                if (value.vt == VT_LPWSTR && value.pwszVal) name = value.pwszVal;
-                PropVariantClear(&value);
-            }
-            properties->Release();
-        }
-        device_list.push_back({
-            copy_string(id.c_str()),
-            copy_string(name.c_str()),
-            is_capture,
-            (unsigned char)(id == default_id ? 1 : 0)
-        });
-
-        if (!is_capture && policy) {
-            IAudioSessionManager2* manager = nullptr;
-            if (SUCCEEDED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, (void**)&manager))) {
-                IAudioSessionEnumerator* sessions = nullptr;
-                if (SUCCEEDED(manager->GetSessionEnumerator(&sessions))) {
-                    int session_count = 0;
-                    if (SUCCEEDED(sessions->GetCount(&session_count))) {
-                        for (int j = 0; j < session_count; ++j) {
-                            IAudioSessionControl* control = nullptr;
-                            if (FAILED(sessions->GetSession(j, &control))) continue;
-                            IAudioSessionControl2* control2 = nullptr;
-                            if (FAILED(control->QueryInterface(__uuidof(IAudioSessionControl2), (void**)&control2))) {
-                                control->Release();
-                                continue;
-                            }
-                            DWORD process = 0;
-                            if (FAILED(control2->GetProcessId(&process)) || process == 0) {
-                                control2->Release();
-                                control->Release();
-                                continue;
-                            }
-                            ProcessIdentity identity = process_identity(process);
-                            std::wstring session_name = identity.friendly;
-                            LPWSTR display = nullptr;
-                            if (SUCCEEDED(control2->GetDisplayName(&display)) && display && *display && display[0] != L'@') {
-                                session_name = display;
-                            }
-                            if (display) CoTaskMemFree(display);
-                            std::wstring route;
-                            get_route(policy, process, &route);
-                            session_list.push_back({
-                                process,
-                                copy_string(identity.exe.c_str()),
-                                copy_string(session_name.c_str()),
-                                route.empty() ? nullptr : copy_string(route.c_str())
-                            });
-                            control2->Release();
-                            control->Release();
-                        }
-                    }
-                    sessions->Release();
-                }
-                manager->Release();
-            }
-        }
-        device->Release();
-    }
-    collection->Release();
-}
-
-// ---------------------------------------------------------------------------
-// Live session/device cache used for fast meters and volume changes.
-// Only used from the engine thread, but guarded anyway.
-// ---------------------------------------------------------------------------
 struct CachedSession {
     DWORD pid;
     IAudioMeterInformation* meter;
@@ -361,13 +280,121 @@ static void drain_monitor_locked() {
     }
 }
 
+static void enumerate_endpoints(
+    IMMDeviceEnumerator* enumerator,
+    EDataFlow flow,
+    IAudioPolicyConfig21H2* policy,
+    std::vector<DeviceInfo>& device_list,
+    std::vector<SessionInfo>& session_list,
+    bool rebuild_cache
+) {
+    const unsigned char is_capture = flow == eCapture ? 1 : 0;
+    const std::wstring default_id = default_endpoint_id(enumerator, flow);
+    IMMDeviceCollection* collection = nullptr;
+    if (FAILED(enumerator->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &collection))) return;
+    UINT count = 0;
+    collection->GetCount(&count);
+    for (UINT i = 0; i < count; ++i) {
+        IMMDevice* device = nullptr;
+        if (FAILED(collection->Item(i, &device))) continue;
+        LPWSTR raw_id = nullptr;
+        if (FAILED(device->GetId(&raw_id))) {
+            device->Release();
+            continue;
+        }
+        std::wstring id(raw_id);
+        CoTaskMemFree(raw_id);
+
+        if (rebuild_cache) {
+            CachedDevice cached{id, nullptr};
+            device->Activate(__uuidof(IAudioMeterInformation), CLSCTX_ALL, nullptr, (void**)&cached.meter);
+            g_cache_devices.push_back(cached);
+        }
+
+        IPropertyStore* properties = nullptr;
+        std::wstring name = id;
+        if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, &properties))) {
+            PROPVARIANT value;
+            PropVariantInit(&value);
+            if (SUCCEEDED(properties->GetValue(PKEY_Device_FriendlyName, &value))) {
+                if (value.vt == VT_LPWSTR && value.pwszVal) name = value.pwszVal;
+                PropVariantClear(&value);
+            }
+            properties->Release();
+        }
+        device_list.push_back({
+            copy_string(id.c_str()),
+            copy_string(name.c_str()),
+            is_capture,
+            (unsigned char)(id == default_id ? 1 : 0)
+        });
+
+        if (!is_capture && policy) {
+            IAudioSessionManager2* manager = nullptr;
+            if (SUCCEEDED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, (void**)&manager))) {
+                IAudioSessionEnumerator* sessions = nullptr;
+                if (SUCCEEDED(manager->GetSessionEnumerator(&sessions))) {
+                    int session_count = 0;
+                    if (SUCCEEDED(sessions->GetCount(&session_count))) {
+                        for (int j = 0; j < session_count; ++j) {
+                            IAudioSessionControl* control = nullptr;
+                            if (FAILED(sessions->GetSession(j, &control))) continue;
+                            IAudioSessionControl2* control2 = nullptr;
+                            if (FAILED(control->QueryInterface(__uuidof(IAudioSessionControl2), (void**)&control2))) {
+                                control->Release();
+                                continue;
+                            }
+                            DWORD process = 0;
+                            if (FAILED(control2->GetProcessId(&process)) || process == 0) {
+                                control2->Release();
+                                control->Release();
+                                continue;
+                            }
+                            if (rebuild_cache) {
+                                CachedSession cached{process, nullptr, nullptr};
+                                control->QueryInterface(__uuidof(IAudioMeterInformation), (void**)&cached.meter);
+                                control->QueryInterface(__uuidof(ISimpleAudioVolume), (void**)&cached.volume);
+                                g_cache_sessions.push_back(cached);
+                            }
+                            ProcessIdentity identity = process_identity(process);
+                            std::wstring session_name = identity.friendly;
+                            LPWSTR display = nullptr;
+                            if (SUCCEEDED(control2->GetDisplayName(&display)) && display && *display && display[0] != L'@') {
+                                session_name = display;
+                            }
+                            if (display) CoTaskMemFree(display);
+                            std::wstring route;
+                            get_route(policy, process, &route);
+                            session_list.push_back({
+                                process,
+                                copy_string(identity.exe.c_str()),
+                                copy_string(session_name.c_str()),
+                                route.empty() ? nullptr : copy_string(route.c_str())
+                            });
+                            control2->Release();
+                            control->Release();
+                        }
+                    }
+                    sessions->Release();
+                }
+                manager->Release();
+            }
+        }
+        device->Release();
+    }
+    collection->Release();
+}
+
 extern "C" {
 
-__declspec(dllexport) long audio_refresh(
+static long audio_refresh_impl(
     DeviceInfo** devices_out,
     unsigned long* device_count_out,
     SessionInfo** sessions_out,
     unsigned long* session_count_out,
+    unsigned long* cache_session_count_out,
+    unsigned long* cache_device_count_out,
+    bool rebuild_cache,
     wchar_t** error
 ) {
     if (error) *error = nullptr;
@@ -375,6 +402,8 @@ __declspec(dllexport) long audio_refresh(
     *device_count_out = 0;
     *sessions_out = nullptr;
     *session_count_out = 0;
+    if (cache_session_count_out) *cache_session_count_out = 0;
+    if (cache_device_count_out) *cache_device_count_out = 0;
 
     HRESULT hr = ensure_com();
     if (FAILED(hr)) { set_error(error, L"Could not initialize COM", hr); return hr; }
@@ -384,7 +413,7 @@ __declspec(dllexport) long audio_refresh(
     if (FAILED(hr)) { set_error(error, L"Windows per-application audio routing is unavailable", hr); return hr; }
 
     IMMDeviceEnumerator* enumerator = nullptr;
-    hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
+    hr = get_enumerator(&enumerator);
     if (FAILED(hr)) {
         set_error(error, L"Could not enumerate Windows audio devices", hr);
         release_policy(policy);
@@ -393,8 +422,17 @@ __declspec(dllexport) long audio_refresh(
 
     std::vector<DeviceInfo> device_list;
     std::vector<SessionInfo> session_list;
-    enumerate_endpoints(enumerator, eRender, policy, device_list, session_list);
-    enumerate_endpoints(enumerator, eCapture, nullptr, device_list, session_list);
+    if (rebuild_cache) {
+        std::lock_guard<std::mutex> lock(g_cache_mutex);
+        cache_clear_locked();
+        enumerate_endpoints(enumerator, eRender, policy, device_list, session_list, true);
+        enumerate_endpoints(enumerator, eCapture, nullptr, device_list, session_list, true);
+        if (cache_session_count_out) *cache_session_count_out = (unsigned long)g_cache_sessions.size();
+        if (cache_device_count_out) *cache_device_count_out = (unsigned long)g_cache_devices.size();
+    } else {
+        enumerate_endpoints(enumerator, eRender, policy, device_list, session_list, false);
+        enumerate_endpoints(enumerator, eCapture, nullptr, device_list, session_list, false);
+    }
 
     enumerator->Release();
     release_policy(policy);
@@ -415,6 +453,46 @@ __declspec(dllexport) long audio_refresh(
     *sessions_out = session_array;
     *session_count_out = (unsigned long)session_list.size();
     return S_OK;
+}
+
+__declspec(dllexport) long audio_refresh(
+    DeviceInfo** devices_out,
+    unsigned long* device_count_out,
+    SessionInfo** sessions_out,
+    unsigned long* session_count_out,
+    wchar_t** error
+) {
+    return audio_refresh_impl(
+        devices_out,
+        device_count_out,
+        sessions_out,
+        session_count_out,
+        nullptr,
+        nullptr,
+        false,
+        error
+    );
+}
+
+__declspec(dllexport) long audio_refresh_and_cache(
+    DeviceInfo** devices_out,
+    unsigned long* device_count_out,
+    SessionInfo** sessions_out,
+    unsigned long* session_count_out,
+    unsigned long* cache_session_count_out,
+    unsigned long* cache_device_count_out,
+    wchar_t** error
+) {
+    return audio_refresh_impl(
+        devices_out,
+        device_count_out,
+        sessions_out,
+        session_count_out,
+        cache_session_count_out,
+        cache_device_count_out,
+        true,
+        error
+    );
 }
 
 __declspec(dllexport) long audio_read_route(unsigned long process, wchar_t** device_id_out, wchar_t** error) {
@@ -546,7 +624,7 @@ __declspec(dllexport) long audio_set_process_volume(unsigned long process_id, fl
     if (FAILED(hr)) { set_error(error, L"Could not initialize COM", hr); return hr; }
 
     IMMDeviceEnumerator* enumerator = nullptr;
-    hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
+    hr = get_enumerator(&enumerator);
     if (FAILED(hr)) { set_error(error, L"Could not create device enumerator", hr); return hr; }
 
     IMMDeviceCollection* collection = nullptr;
@@ -608,7 +686,7 @@ __declspec(dllexport) long audio_cache_rebuild(unsigned long* session_count, uns
     if (FAILED(hr)) { set_error(error, L"Could not initialize COM", hr); return hr; }
 
     IMMDeviceEnumerator* enumerator = nullptr;
-    hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
+    hr = get_enumerator(&enumerator);
     if (FAILED(hr)) { set_error(error, L"Could not create device enumerator", hr); return hr; }
 
     const EDataFlow flows[2] = {eRender, eCapture};

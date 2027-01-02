@@ -26,6 +26,15 @@ unsafe extern "C" {
         session_count: *mut u32,
         error: *mut *mut u16,
     ) -> i32;
+    fn audio_refresh_and_cache(
+        devices: *mut *mut DeviceInfo,
+        device_count: *mut u32,
+        sessions: *mut *mut SessionInfo,
+        session_count: *mut u32,
+        cache_session_count: *mut u32,
+        cache_device_count: *mut u32,
+        error: *mut *mut u16,
+    ) -> i32;
     fn audio_read_route(process_id: u32, device_id: *mut *mut u16, error: *mut *mut u16) -> i32;
     fn audio_route(process_id: u32, device_id: *const u16, error: *mut *mut u16) -> i32;
     fn audio_clear_route(process_id: u32, error: *mut *mut u16) -> i32;
@@ -62,7 +71,7 @@ pub struct Session {
     pub device_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
     pub devices: Vec<Device>,
     pub sessions: Vec<Session>,
@@ -103,6 +112,39 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
 }
 
+unsafe fn unpack_snapshot(
+    devices: *mut DeviceInfo,
+    device_count: u32,
+    sessions: *mut SessionInfo,
+    session_count: u32,
+) -> Snapshot {
+    let devices_out = (0..device_count)
+        .map(|i| {
+            let item = &*devices.add(i as usize);
+            Device {
+                id: wide_to_string(item.id),
+                name: wide_to_string(item.name),
+                is_capture: item.is_capture != 0,
+                is_default: item.is_default != 0,
+            }
+        })
+        .collect();
+    let sessions_out = (0..session_count)
+        .map(|i| {
+            let item = &*sessions.add(i as usize);
+            Session {
+                process_id: item.process_id,
+                exe: wide_to_string(item.exe),
+                name: wide_to_string(item.name),
+                device_id: (!item.device_id.is_null()).then(|| wide_to_string(item.device_id)),
+            }
+        })
+        .collect();
+    audio_free_devices(devices, device_count);
+    audio_free_sessions(sessions, session_count);
+    Snapshot { devices: devices_out, sessions: sessions_out }
+}
+
 /// Enumerates active devices and audio sessions (with persisted routes).
 pub fn enumerate() -> Result<Snapshot, String> {
     unsafe {
@@ -115,31 +157,7 @@ pub fn enumerate() -> Result<Snapshot, String> {
         if hr < 0 {
             return Err(take_error(error, "Windows audio is unavailable."));
         }
-        let devices_out = (0..device_count)
-            .map(|i| {
-                let item = &*devices.add(i as usize);
-                Device {
-                    id: wide_to_string(item.id),
-                    name: wide_to_string(item.name),
-                    is_capture: item.is_capture != 0,
-                    is_default: item.is_default != 0,
-                }
-            })
-            .collect();
-        let sessions_out = (0..session_count)
-            .map(|i| {
-                let item = &*sessions.add(i as usize);
-                Session {
-                    process_id: item.process_id,
-                    exe: wide_to_string(item.exe),
-                    name: wide_to_string(item.name),
-                    device_id: (!item.device_id.is_null()).then(|| wide_to_string(item.device_id)),
-                }
-            })
-            .collect();
-        audio_free_devices(devices, device_count);
-        audio_free_sessions(sessions, session_count);
-        Ok(Snapshot { devices: devices_out, sessions: sessions_out })
+        Ok(unpack_snapshot(devices, device_count, sessions, session_count))
     }
 }
 
@@ -235,6 +253,36 @@ pub struct MeterCache {
 }
 
 impl MeterCache {
+    /// Enumerates active devices/sessions and rebuilds the live COM cache in a single pass.
+    pub fn refresh_and_rebuild(&mut self) -> Result<Snapshot, String> {
+        unsafe {
+            let mut devices = std::ptr::null_mut();
+            let mut device_count = 0;
+            let mut sessions = std::ptr::null_mut();
+            let mut session_count = 0;
+            let mut cache_session_count = 0;
+            let mut cache_device_count = 0;
+            let mut error = std::ptr::null_mut();
+            let hr = audio_refresh_and_cache(
+                &mut devices,
+                &mut device_count,
+                &mut sessions,
+                &mut session_count,
+                &mut cache_session_count,
+                &mut cache_device_count,
+                &mut error,
+            );
+            self.pids = (0..cache_session_count).map(|i| audio_cache_session_pid(i)).collect();
+            self.device_ids = (0..cache_device_count).map(|i| wide_to_string(audio_cache_device_id(i))).collect();
+            self.session_buffer = vec![0.0; self.pids.len()];
+            self.device_buffer = vec![0.0; self.device_ids.len()];
+            if hr < 0 {
+                return Err(take_error(error, "Windows audio is unavailable."));
+            }
+            Ok(unpack_snapshot(devices, device_count, sessions, session_count))
+        }
+    }
+
     pub fn rebuild(&mut self) -> Result<(), String> {
         unsafe {
             let mut session_count = 0;

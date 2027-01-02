@@ -1,5 +1,5 @@
 use crate::engine::{self, Controller, View};
-use crate::model::{group_sessions, peak_to_meter, AppGroup, ChannelKind, Edit, MixerConfig, Settings};
+use crate::model::{peak_to_meter, AppGroup, ChannelKind, Edit, MixerConfig, Settings};
 use crate::system;
 use crate::ui::channel_strip::{draw_channel_strip, StripProps};
 use crate::ui::channel_view::{draw_channel_detail, DetailProps};
@@ -16,7 +16,10 @@ pub struct AudioRouterApp {
     active_tab: ActiveTab,
     /// Smoothed meter levels keyed by channel id or `app:<key>`.
     meter_display: HashMap<String, f32>,
+    /// Reusable scratch buffer for computing raw meter levels each frame.
+    meter_raw: HashMap<String, f32>,
     last_frame: Instant,
+    last_light_theme: Option<bool>,
     show_settings: bool,
     settings_draft: Option<Settings>,
     _hotkeys: Option<system::Hotkeys>,
@@ -56,7 +59,9 @@ impl AudioRouterApp {
             ctl,
             active_tab: ActiveTab::Mixer,
             meter_display: HashMap::new(),
+            meter_raw: HashMap::new(),
             last_frame: Instant::now(),
+            last_light_theme: None,
             show_settings: false,
             settings_draft: None,
             _hotkeys: hotkeys,
@@ -68,8 +73,10 @@ impl AudioRouterApp {
     }
 
     /// Computes raw meter levels for every channel and app, then applies peak-hold decay.
-    fn update_meters(&mut self, view: &View, groups: &[AppGroup]) {
-        let mut raw: HashMap<String, f32> = HashMap::new();
+    /// Returns `true` if any meter is still decaying toward a lower value.
+    fn update_meters(&mut self, view: &View, groups: &[AppGroup]) -> bool {
+        let raw = &mut self.meter_raw;
+        raw.clear();
         let config = &view.config;
         for app in groups {
             let peak = app.pids.iter().filter_map(|p| view.peaks.sessions.get(p)).fold(0.0f32, |a, b| a.max(*b));
@@ -100,11 +107,22 @@ impl AudioRouterApp {
         let dt = self.last_frame.elapsed().as_secs_f32().min(0.25);
         self.last_frame = Instant::now();
         let decay = 1.6 * dt;
+        let mut decaying = false;
         self.meter_display.retain(|k, _| raw.contains_key(k));
-        for (key, value) in raw {
-            let shown = self.meter_display.entry(key).or_insert(0.0);
-            *shown = if value >= *shown { value } else { (*shown - decay).max(value) };
+        for (key, value) in raw.iter() {
+            let value = *value;
+            let shown = self.meter_display.entry(key.clone()).or_insert(0.0);
+            if value >= *shown {
+                *shown = value;
+            } else {
+                let next = (*shown - decay).max(value);
+                if next > value + 0.001 {
+                    decaying = true;
+                }
+                *shown = next;
+            }
         }
+        decaying
     }
 
     fn meter(&self, key: &str) -> f32 {
@@ -477,16 +495,20 @@ impl eframe::App for AudioRouterApp {
         self.ctl.set_ui_visible(visible);
 
         let view = self.ctl.view();
-        let palette = Palette::for_mode(view.config.settings.light_theme);
-        let mut visuals = if palette.is_light { egui::Visuals::light() } else { egui::Visuals::dark() };
-        visuals.panel_fill = palette.bg_window;
-        visuals.window_fill = palette.bg_strip;
-        visuals.widgets.noninteractive.bg_fill = palette.bg_strip;
-        visuals.selection.bg_fill = palette.tab_active_bg;
-        ctx.set_visuals(visuals);
+        let light_theme = view.config.settings.light_theme;
+        let palette = Palette::for_mode(light_theme);
+        if self.last_light_theme != Some(light_theme) {
+            let mut visuals = if palette.is_light { egui::Visuals::light() } else { egui::Visuals::dark() };
+            visuals.panel_fill = palette.bg_window;
+            visuals.window_fill = palette.bg_strip;
+            visuals.widgets.noninteractive.bg_fill = palette.bg_strip;
+            visuals.selection.bg_fill = palette.tab_active_bg;
+            ctx.set_visuals(visuals);
+            self.last_light_theme = Some(light_theme);
+        }
 
-        let groups = group_sessions(&view.snapshot.sessions);
-        self.update_meters(&view, &groups);
+        let groups = view.groups.clone();
+        let meters_decaying = self.update_meters(&view, &groups);
         let mut edits = Vec::new();
 
         egui::TopBottomPanel::top("sonar_header")
@@ -551,7 +573,13 @@ impl eframe::App for AudioRouterApp {
         );
         self.handle_close_request(ctx, &view);
         self.handle_screenshot(ctx);
-        ctx.request_repaint_after(Duration::from_secs(1));
+        if visible {
+            if meters_decaying {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            } else {
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
