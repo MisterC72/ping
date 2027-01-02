@@ -10,11 +10,18 @@ Ping gives you Sonar-style mixer channels (`MASTER`, `GAME`, `CHAT`, `MEDIA`, `M
 
 - **Per-App Channel Routing**: Drag and drop running audio apps from **Apps to be routed** onto `GAME`, `CHAT`, `MEDIA`, or custom `AUX` channels (or right-click to assign). All processes belonging to an executable (e.g., Chrome, Edge, Discord) are grouped and routed together.
 - **Auto-Routing Engine**: A background thread reconciles Windows audio endpoints every 2 seconds, so newly launched apps automatically route to their saved channel and inherit your current fader, mute, and ChatMix levels—even when Ping is minimized to the system tray.
-- **Live Peak Audio Meters**: Real-time, dB-scaled peak meters with smooth decay beside every channel fader and inside each channel tab. While the window is visible, the **MIC** channel also monitors your active input device.
+- **Live Peak Audio Meters**: Real-time, dB-scaled peak meters with smooth decay beside every channel fader and inside each channel tab. Live **MIC** metering is opt-in from **Settings** (off by default so the Windows mic-in-use indicator stays off).
 - **Per-App Sub-Mix & Channel Tabs**: Open the `Game`, `Chat`, `Media`, `Mic`, or `Aux` tabs to adjust relative volume trim and mute state for each individual app inside that channel.
+- **Channel-Colored App Pills**: Routed apps are tinted and bordered with their column's accent color for at-a-glance identification.
 - **Device Fallback Priority**: Define an ordered primary + fallback device list per channel. If your headset disconnects, Ping automatically switches the channel and its apps to the next available device.
-- **ChatMix**: A dedicated horizontal balance bar below the mixer with a center (`0`) tick, snap-to-center, and live Game/Chat percentage readouts.
-- **System Tray & Start with Windows**: Optional close-to-tray behavior and autostart (`--minimized`) configurable from **Settings**.
+- **ChatMix**: A dedicated horizontal balance bar below the mixer with a center (`0`) tick, snap-to-center, double-click reset, and live Game/Chat percentage readouts.
+- **Customizable Settings Panel**: A centered modal with toggle switches and **Apply** / **Close** buttons (**Apply** is only enabled when changes are pending):
+  - **Theme**: Switch between **Dark** and **Light** modes (with adjusted high-contrast accents for light mode).
+  - **Show ChatMix bar**: Show or hide the bottom ChatMix bar (reclaiming vertical space for taller faders when hidden).
+  - **Show Mic channel**: Show or hide the **MIC** strip and tab.
+  - **Close to system tray**: Keep Ping routing in the background when the window is closed.
+  - **Start with Windows**: Launch minimized to the system tray at login (`--minimized`).
+  - **Monitor microphone meter**: Keep a silent capture stream open while the window is visible for live **MIC** peak levels (triggers the Windows mic-in-use indicator).
 - **Global Hotkeys**:
   | Shortcut | Action |
   | :--- | :--- |
@@ -106,5 +113,18 @@ Ping uses native Windows APIs instead of installing virtual audio devices:
         ├── channel_view.rs  # Per-app sub-mix & device fallback priority tab
         ├── chatmix.rs       # Full-width ChatMix balance bar
         ├── icons.rs         # Vector icons painted via egui::Painter
-        └── theme.rs         # Dark palette and channel accent colors
+        └── theme.rs         # Dark/light palettes, accents, and app pill colors
 ```
+
+---
+
+## License
+
+This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see the [LICENSE](LICENSE) file for the full text. You are free to fork, modify, and redistribute it, provided any distributed derivative works remain under the GPL-3.0 with source code available.
+
+---
+
+## Acknowledgments
+
+- Built with AI assistance (prototyping, architecture, native Windows Core Audio integration, and UI development).
+- Inspired by the audio routing workflow of SteelSeries Sonar, without the surrounding suite.
